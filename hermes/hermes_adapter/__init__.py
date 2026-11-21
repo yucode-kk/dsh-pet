@@ -53,7 +53,9 @@ def register(ctx: Any) -> None:
     commands.attach(ctx, sidecar)
 
     ctx.register_hook("on_session_start", notifier.on_session_start)
+    ctx.register_hook("pre_tool_call", notifier.on_pre_tool)
     ctx.register_hook("post_tool_call", notifier.on_post_tool)
+    ctx.register_hook("on_interim_message", notifier.on_interim)
     ctx.register_hook("on_session_end", notifier.on_session_end)
 
     # 插件被停用/卸载时收尾；只停“自己拉起来的”那只，绝不误停别的实例。

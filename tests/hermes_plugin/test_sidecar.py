@@ -1200,6 +1200,13 @@ def test_child_env_extra_overrides_and_skips_empty(monkeypatch):
     assert "DSH_PET_ELECTRON_PATH" not in env  # 空值不落进环境
 
 
+def test_child_env_passes_helper_debug_port(monkeypatch):
+    # 文档里的 CDP 调试口：不加白名单的话 `DSH_PET_HELPER_DEBUG_PORT=9333 hermes dsh-pet start`
+    # 只是给 CLI 自己看的，Helper 进程收不到，端口永远不开。
+    monkeypatch.setenv("DSH_PET_HELPER_DEBUG_PORT", "9333")
+    assert S._child_env()["DSH_PET_HELPER_DEBUG_PORT"] == "9333"
+
+
 def test_start_child_env_excludes_host_secrets(sidecar_env, monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "sk-secret")
     monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "aws-secret")

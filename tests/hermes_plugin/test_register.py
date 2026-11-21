@@ -91,7 +91,13 @@ def test_register_wires_hooks_and_unload(gateway_env, monkeypatch):
     plugin.register(ctx)
 
     hook_names = [name for name, _ in ctx.hooks]
-    assert hook_names == ["on_session_start", "post_tool_call", "on_session_end"]
+    assert hook_names == [
+        "on_session_start",
+        "pre_tool_call",
+        "post_tool_call",
+        "on_interim_message",
+        "on_session_end",
+    ]
     assert all(callable(handler) for _, handler in ctx.hooks)
     assert len(ctx.cli_commands) == 1
     assert len(ctx.unload_callbacks) == 1
@@ -110,7 +116,13 @@ def test_register_skips_autostart_when_not_gateway(gateway_env, monkeypatch):
     ctx = FakeCtx({"autostart": True})
     plugin.register(ctx)
 
-    assert [name for name, _ in ctx.hooks] == ["on_session_start", "post_tool_call", "on_session_end"]
+    assert [name for name, _ in ctx.hooks] == [
+        "on_session_start",
+        "pre_tool_call",
+        "post_tool_call",
+        "on_interim_message",
+        "on_session_end",
+    ]
 
 
 def test_register_skips_autostart_during_doctor(gateway_env, monkeypatch):

@@ -1,7 +1,7 @@
 name: dsh-pet
 label: dsh-pet 桌宠
 kind: standalone
-version: 0.2.1
+version: 0.3.0
 manifest_version: 2
 api_version: 1
 license: MIT
@@ -29,10 +29,13 @@ python_runtime: external
 # 只做宿主适配，不新增模型可调用工具。
 provides_tools: []
 
-# 最小映射：会话开始 → thinking，工具结束 → working，回合结束 → 清回空闲。
+# 最小映射：会话开始 → thinking，工具开始 → working（气泡写这一步的具体动作），
+# 工具跑得久结束时补一个 ✓，模型中间说话 → thinking，回合结束 → 清回空闲。
 provides_hooks:
   - on_session_start
+  - pre_tool_call
   - post_tool_call
+  - on_interim_message
   - on_session_end
 
 config_schema:

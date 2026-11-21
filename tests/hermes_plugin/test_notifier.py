@@ -43,16 +43,86 @@ def test_hooks_enqueue_expected_states(monkeypatch):
     monkeypatch.setattr(n, "_ensure_thread", lambda: None)
 
     n.on_session_start(session_id="s1")
-    n.on_post_tool(tool_name="terminal")
-    n.on_post_tool()
+    n.on_pre_tool(tool_name="read_file", args={"path": "E:/dsh-pr/hermes_adapter/sidecar.py"})
+    n.on_post_tool(tool_name="read_file", args={"path": "E:/x/sidecar.py"}, duration_ms=120)
+    n.on_interim(text="我先看看代码")
     n.on_session_end(turn_exit_reason="completed")
 
     assert [n._queue.get_nowait() for _ in range(4)] == [
         ("thinking", None),
-        ("working", "工具 terminal"),
-        ("working", None),
+        ("working", "读 sidecar.py"),
+        ("thinking", "我先看看代码"),
         ("clear", None),
     ]
+
+
+def test_post_tool_marks_only_long_runs(monkeypatch):
+    n = Notifier(RecordingSidecar())
+    monkeypatch.setattr(n, "_ensure_thread", lambda: None)
+
+    n.on_post_tool(tool_name="terminal", args={"command": "npm test"}, duration_ms=4200)
+    n.on_post_tool(tool_name="terminal", args={"command": "ls"}, duration_ms="快得没法量")
+    n.on_post_tool(tool_name="terminal", args={"command": "ls"})
+    n.on_post_tool(duration_ms=9999)  # 没有工具名：不写
+
+    assert [n._queue.get_nowait() for _ in range(1)] == [("working", "✓ 跑 npm test")]
+    assert n._queue.empty()
+
+
+def test_interim_without_text_keeps_generic_thinking(monkeypatch):
+    n = Notifier(RecordingSidecar())
+    monkeypatch.setattr(n, "_ensure_thread", lambda: None)
+
+    n.on_interim(text="")
+    n.on_interim()
+
+    assert [n._queue.get_nowait() for _ in range(2)] == [("thinking", None), ("thinking", None)]
+
+
+def test_pre_tool_without_name_skips_write(monkeypatch):
+    n = Notifier(RecordingSidecar())
+    monkeypatch.setattr(n, "_ensure_thread", lambda: None)
+
+    n.on_pre_tool()
+
+    assert n._queue.empty()
+
+
+@pytest.mark.parametrize(
+    ("tool", "args", "expected"),
+    [
+        ("terminal", {"command": "npm test"}, "跑 npm test"),
+        ("terminal", {"command": "cd /e/dsh-pr && ls -la"}, "跑 cd /e/dsh-pr && ls -la"),
+        ("execute_code", {"code": "# 统计用例数\nprint(1)"}, "跑脚本 统计用例数"),
+        ("read_file", {"path": r"E:\dsh-pr\hermes\hermes_adapter\sidecar.py"}, "读 sidecar.py"),
+        ("patch", {"file_path": "/e/dsh-pr/hermes/plugin.yaml"}, "改 plugin.yaml"),
+        ("search_files", {"pattern": "表情包"}, "搜 表情包"),
+        ("web_search", {"query": "hermes plugin hooks"}, "搜网 hermes plugin hooks"),
+        ("web_extract", {"urls": ["https://example.com/a"]}, "读网页 https://example.com/a"),
+        ("skill_view", {"name": "hermes-agent"}, "看技能 hermes-agent"),
+        ("delegate_task", {"goal": "查一下发布流程"}, "派子任务 查一下发布流程"),
+        ("skills_list", {}, "列技能"),
+        ("memory", {"operations": [{"action": "add", "content": "秘密"}]}, "记笔记"),
+        ("kanban_create", {"title": "写文档"}, "建卡"),
+        ("some_new_tool", {"whatever": 1}, "工具 some_new_tool"),
+        ("terminal", {"command": ""}, "跑"),
+        ("read_file", {"path": ""}, "读"),
+        ("read_file", {"path": "''"}, "读"),
+        ("execute_code", {"code": "###\nprint(1)"}, "跑脚本"),
+        ("read_file", "不是字典", "读"),
+        ("terminal", {"command": "x" * 200}, "跑 " + "x" * 25 + "…"),
+        (None, None, None),
+        ("   ", {}, None),
+    ],
+)
+def test_describe_tool_reads_the_step_out_of_args(tool, args, expected):
+    assert notifier_mod.describe_tool(tool, args) == expected
+
+
+def test_describe_tool_never_exceeds_task_limit():
+    text = notifier_mod.describe_tool("unknown-tool-with-a-very-long-name-that-will-not-fit", {})
+    assert text is not None and len(text) <= notifier_mod.TASK_LIMIT
+
 
 
 def test_push_drops_new_item_when_queue_full(monkeypatch):

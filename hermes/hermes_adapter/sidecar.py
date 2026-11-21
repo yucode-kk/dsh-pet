@@ -77,8 +77,11 @@ _ENV_KEYS = frozenset(
         "LC_ALL",
     }
 )
-#: 显式 opt-in 的运行时定位开关（用户/宿主自己设的），不是凭据，按需透传。
-_ENV_RUNTIME_KEYS = frozenset({"DSH_PET_ELECTRON_PATH", "DSH_PET_ELECTRON_MIRROR"})
+#: 显式 opt-in 的运行时定位/调试开关（用户/宿主自己设的），不是凭据，按需透传。
+#: DSH_PET_HELPER_DEBUG_PORT 是文档里给的 CDP 调试口，排查桌面菜单/动画时要用。
+_ENV_RUNTIME_KEYS = frozenset(
+    {"DSH_PET_ELECTRON_PATH", "DSH_PET_ELECTRON_MIRROR", "DSH_PET_HELPER_DEBUG_PORT"}
+)
 #: npm 的 proxy / registry / cache 配置是工具配置，不是凭据，装运行时的时候照原样透传。
 _ENV_NPM_PREFIX = "NPM_CONFIG_"
 
