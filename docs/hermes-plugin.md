@@ -24,14 +24,20 @@ Hermes 网关 ──加载──> hermes/plugin.yaml + __init__.py
 ```
 
 - 不新增模型可调用工具：桌宠的交互仍然是它自己的窗口、菜单和设置页。
-- 钩子做“步骤级映射”：会话开始 → `thinking`；工具**开始**时就发 `working`，气泡里写这一步的具体动作
-  （`跑 npm test`、`读 sidecar.py`、`搜 表情包`、`派子任务 …`），不再等工具结束才笼统地说「工具 terminal」；
-  跑得久的工具结束补一句 `✓ …`，短工具不补、免得气泡闪；模型在回合中间说话（`on_interim_message`）当作
-  `thinking` 显示原文摘要；回合结束 → 清回空闲。
+- 钩子照抄上游 dsh-pet 的做法（`src/host/work-status.ts` + `tool-detail/` + `session-notify.ts`），气泡是两层叠出来的：
+  **底稿**是 `todo_list` 清单里的当前项（最后一个 `in_progress`，没有就取第一个 `pending`，40 码点截断）；
+  **覆盖**是工具执行期间的「这一步在干嘛」——`terminal` 只认命令名 / 子命令查表（`npm test`、`git status`），
+  复合命令（`;` `|` `&&` 换行）一律不猜，文件类工具只给文件名，目标太长就换成氛围兜底句，
+  **任何参数值都不上气泡**；工具一结束气泡就还给底稿。`todo_list` / `clarify` 这类本身没信息量的工具不覆盖气泡。
+- 档位按会话事件推进：会话开始 → `thinking`、工具开始 → `working`、工具结束 → `result`、问用户 → `waiting`、
+  回合结束 → `success` / `error` / `waiting`。跨会话按 waiting > error > working > thinking > result > success
+  取一个显示；`working → result` 的抖动 5 秒内压住，免得动画反复从第 0 帧重播。
+- 回合结束之后：终态（success / error）的气泡由**客户端** 10 秒后自动收起，宿主 60 秒后清掉该会话条目
+  （上游 `TERMINAL_KEEP_MS`）；被打断（`aborted` / `interrupted`）不庆祝，直接清回空闲。
   清空挂在 `on_session_end` 上，不用 `post_llm_call`——后者每次模型调用都会触发，带工具调用的回合会闪。
 - 另外有个看门狗：进行中的档位 120 秒没新事件就自动清回空闲（`DSH_PET_IDLE_TIMEOUT` 可调）。后台技能复核、
-  临时子会话里的工具调用不一定走完整回合收尾，光靠钩子会让“工具 skill_manage”这种状态和动作一直循环挂在那儿。
-  写状态走后台守护线程，Hermes 的回合不会被本机 HTTP 阻塞。
+  临时子会话里的工具调用不一定走完整回合收尾，光靠钩子会让状态和动作一直循环挂在那儿。
+  发状态走后台守护线程，Hermes 的回合不会被本机 HTTP 阻塞。
 - 自动拉起只发生在 `hermes gateway run` 这个常驻进程里；`hermes plugins list` 这类一次性命令不会弹宠物。
 
 ## 桌面窗口里的吃白饭
