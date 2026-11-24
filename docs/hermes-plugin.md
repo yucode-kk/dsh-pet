@@ -28,7 +28,8 @@ Hermes 网关 ──加载──> hermes/plugin.yaml + __init__.py
   **底稿**是 `todo_list` 清单里的当前项（最后一个 `in_progress`，没有就取第一个 `pending`，40 码点截断）；
   **覆盖**是工具执行期间的「这一步在干嘛」——`terminal` 只认命令名 / 子命令查表（`npm test`、`git status`），
   复合命令（`;` `|` `&&` 换行）一律不猜，文件类工具只给文件名，目标太长就换成氛围兜底句，
-  **任何参数值都不上气泡**；工具一结束气泡就还给底稿。`todo_list` / `clarify` 这类本身没信息量的工具不覆盖气泡。
+  **任何参数值都不上气泡**；工具一结束气泡就还给底稿。`todo_list` 这类本身没信息量的工具不覆盖气泡；
+  `clarify` 也不再是「只翻档位」——它有自己的卡片（见下面的「人机输入」一节）。
 - 档位按会话事件推进：会话开始 → `thinking`、工具开始 → `working`、工具结束 → `result`、问用户 → `waiting`、
   回合结束 → `success` / `error` / `waiting`。跨会话按 waiting > error > working > thinking > result > success
   取一个显示；`working → result` 的抖动 5 秒内压住，免得动画反复从第 0 帧重播。
@@ -169,6 +170,74 @@ hermes plugins remove  dsh-pet        # 交互确认输入 y
 
 卸载跑完会复查一遍：进程退没退、端口放没放开。没退就按父子关系强制结束（Windows 用 `taskkill /T`），
 省得留下「窗口还在、状态文件没了」的幽灵实例——那种窗口永远不会有动画。
+
+## 人机输入（clarify / sudo / secret）
+
+Hermes 每挡住一次等人输入，桌宠这边都看得见，能就地答的也答得了。
+
+**clarify —— 支持，气泡 + 右键菜单**
+
+- 问句写进气泡（`POST /broadcast`，`surface=any`、不联动动画），选项注册成右键菜单
+  「更多 → Hermes 提问」里的可点项（`POST /menu/item`，一次最多 4 项，不进气泡）。
+- 点一项就等于在原生面板上点了一下：桥按 `session_id` 找到网关请求表里那条
+  `method == "clarify"` 的 `srq-*` 请求，逐题 `lock_answer(rid, qid, 选项原文)`。
+  最后一题锁上时**网关自己**结单（`request.cancel` + `reason: resolved`），原任务接着跑，
+  不需要谁再按「提交」。
+- 多题（`clarify` 一次最多 5 问）走**滚动窗口**：一次只挂当前这一题的选项，答完自动换成下一题，
+  气泡上带 `1/2` 这样的序号；因此永远碰不到 `/menu/item` 的 20 项上限。
+- 原生界面先答（Desktop / TUI / CLI 的面板）时，`on_human_input_resolved` 一到，
+  气泡 `POST /bubble/clear` 与菜单 `DELETE /menu/item` 一起收掉，两个界面不会各说各话。
+- 长选项按 `/menu/item` 的 32 字符上限截断，桥里留着 label → 原文的映射，
+  **交回去的是完整原文**，不是截断后的 label。
+
+**多会话：一条队列，一张前台卡**
+
+同一个网关里可能同时有好几个会话（Desktop 的两个标签页、多个 profile、后台任务）
+各挡一次 clarify。桥不按「最后来的赢」，而是把所有等待**排成一条全局队列**：
+
+- 身份键是 `profile_id + session_id + request_id + question_id`——`session_id` 只在单个 profile 内唯一，
+  少了 `profile_id` 两个 profile 的同名会话会互相冒名。
+- **当前这张卡永远不被抢**：新请求进来只登记、把气泡尾巴补一句「（共 N 条待处理）」，
+  不会换掉你正在看的那道题。
+- **答完自动接下一位**：当前请求结掉（谁答的都算）后，队首那条最老的 pending 顶上来。
+- **手动切换只换显示**：右键菜单里另有「Hermes 待处理」一组，点某一条就把它切到前台；
+  原来那条的已答部分原地保留，切回去接着答。
+- **后台事件不抢前台**：`working` / `thinking` 这类工作状态照旧走各自的叶子，
+  不参与 HITL 队列，也就不会把一张待答卡顶掉。
+
+**菜单冲突：每次激活换一个 owner**
+
+右键菜单是「owner 整体覆盖」语义，两个请求同时挂菜单必然打架。桥的做法是给每次激活
+发一代新 owner（`Hermes 提问·1`、`Hermes 提问·2`…）：
+
+- 只有**前台**那一条请求的菜单能作答；迟到点击带着上一代的 owner，按 owner 直接丢掉。
+- 同一 owner 重新注册会在宿主侧重建整张表，上一代的「已点」闩锁不会残留。
+- 两条请求的选项文案一模一样（都叫「继续」）也不会串——`/menu/click` 必须同时对上
+  owner 与 label，桥再按当前前台请求的映射表还原成 `(qid, 选项原文)`。
+- 上限不变：label ≤ 32 字符、每个 owner ≤ 20 项；滚动窗口保证一次只挂一道题的选项。
+
+**sudo / secret —— 只提示，不接管**
+
+这两种请求的值只走 viewer 的应答帧（Hermes 的实现里它们连钩子 payload 都不带值），
+所以桌宠只弹一句「请在 Hermes 界面输入」，不注册菜单、不 settle 请求、也不读任何返回值。
+密码与密钥一个字节都不经过桌宠。
+
+**approval（危险命令确认）—— 不支持**
+
+仍在原生界面处理；桌宠只按既有的 `waiting` 档位参与工作状态聚合，不接管答案。
+
+**边界（如实说明）**
+
+- 开放式问题（没有 `choices`）：桌宠只能显示题面，答案得回原生界面输入——桌宠这条通道只有「点选项」一种输入。
+- `multi_select` 问题：桌宠只能单选作答（回来的是一元素列表）。
+- 消息平台（Telegram / QQ 等）的 clarify 走 `tools/clarify_gateway` 的文本通道，不在这条桥上；
+  桌宠只跟本机 viewer 的请求表打交道。
+- 没接 viewer 的回合（headless / 一次性 `chat -q`）根本没有可答的请求，桌宠只显示题面。
+
+**实测环境**：Hermes Agent v0.23.3（Windows 11）+ dsh-pet 0.4.7，独立 `HERMES_HOME`
+跑真网关 + 真 Electron 桌宠，逐条验过：气泡出现、桌宠点选项让原任务继续、原生先答时桌宠自动撤卡、
+多题逐题作答、请求等待期间桌宠退出不会产生错误答案。**sudo / secret 在 Windows 上没有真机验证**
+（Hermes 的 sudo 路径依赖 Unix），只有单元测试与上面的设计约束兜底。
 
 ## 测试
 

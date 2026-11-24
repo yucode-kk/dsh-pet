@@ -14,6 +14,7 @@ import threading
 from typing import Any
 
 from . import commands
+from .human_input import HumanInputBridge
 from .notifier import Notifier
 from .sidecar import PLUGIN_ID, Sidecar
 
@@ -49,6 +50,7 @@ def register(ctx: Any) -> None:
     """Hermes 插件入口：注册钩子、管理命令与收尾。"""
     sidecar = Sidecar(ctx)
     notifier = Notifier(sidecar)
+    human_input = HumanInputBridge(sidecar)
 
     commands.attach(ctx, sidecar)
 
@@ -57,12 +59,17 @@ def register(ctx: Any) -> None:
     ctx.register_hook("post_tool_call", notifier.on_post_tool)
     ctx.register_hook("on_interim_message", notifier.on_interim)
     ctx.register_hook("on_session_end", notifier.on_session_end)
+    # 人机输入：clarify 就地作答，sudo / secret 只提示（值只走原生界面）。
+    ctx.register_hook("on_human_input_request", human_input.on_request)
+    ctx.register_hook("on_human_input_resolved", human_input.on_resolved)
 
     # 插件被停用/卸载时收尾；只停“自己拉起来的”那只，绝不误停别的实例。
     unload = getattr(ctx, "on_unload", None)
     if callable(unload):
         unload(sidecar.stop_if_owned)
+        unload(human_input.stop)
     atexit.register(sidecar.stop_if_owned)
+    atexit.register(human_input.stop)
 
     if sidecar.autostart and _is_gateway_run() and not _is_doctor():
         threading.Thread(

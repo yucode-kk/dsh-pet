@@ -97,12 +97,15 @@ def test_register_wires_hooks_and_unload(gateway_env, monkeypatch):
         "post_tool_call",
         "on_interim_message",
         "on_session_end",
+        "on_human_input_request",
+        "on_human_input_resolved",
     ]
     assert all(callable(handler) for _, handler in ctx.hooks)
     assert len(ctx.cli_commands) == 1
-    assert len(ctx.unload_callbacks) == 1
+    assert len(ctx.unload_callbacks) == 2
     # 卸载回调可以安全调用（没拉起过进程就什么都不做）
-    ctx.unload_callbacks[0]()
+    for callback in ctx.unload_callbacks:
+        callback()
     assert (gateway_env / "plugin-data" / "dsh-pet" / "runtime-home").parent.exists()
 
 
@@ -122,6 +125,8 @@ def test_register_skips_autostart_when_not_gateway(gateway_env, monkeypatch):
         "post_tool_call",
         "on_interim_message",
         "on_session_end",
+        "on_human_input_request",
+        "on_human_input_resolved",
     ]
 
 

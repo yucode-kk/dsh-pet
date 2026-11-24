@@ -1,0 +1,761 @@
+"""把人机输入（clarify / sudo / secret）桥到桌宠。
+
+Hermes 每挡住一次等人输入，桌宠这边应该「看得见」，能就地答的还应该「答得了」：
+
+* **clarify** —— 问句写进气泡，选项写进右键菜单的「更多」里；桌宠点一下选项就等于
+  在 Hermes 界面上点了一下（走 ``clarify.lock``）。最后一题锁上时网关自己把请求结掉，
+  原任务照常跑下去，不需要谁去按「提交」。原生界面先答了，``on_human_input_resolved``
+  一到就把气泡和菜单一起收掉。
+* **sudo / secret** —— 只提示「去 Hermes 界面输入」。密码与密钥一个字节都不经过桌宠：
+  Hermes 的这两个请求只认 viewer 的应答帧，插件的钩子拿不到值，这里也就不假装能拿到。
+
+为什么这么接：``tools/human_input_hooks.py`` 的两个钩子是纯观察者（返回值被忽略、payload
+里没有答案），所以答案通道只能走网关自己的 server→client 请求表
+（``gateway/session_server_requests``）。插件跑在网关进程里，能直接按 request id 把
+``clarify`` 请求答掉——和原生面板按下去的是同一行代码。
+
+已知边界（都是如实的能力边界，不是待办）：
+
+* 开放式问题（没有 choices）只能在原生界面答：桌宠这条通道只有「点选项」一种输入。
+* 菜单 label 上限 32 字符（``/menu/item`` 的 LABEL_MAX），长选项靠本模块的映射表还原。
+* multi_select 问题只能单选作答（回来的是一元素列表）。
+* 消息平台（Telegram/QQ）的 clarify 走 ``tools/clarify_gateway`` 的文本通道，不在这条桥上：
+  桌宠只跟本机 viewer 的请求表打交道。
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import queue
+import threading
+import time
+import urllib.parse
+from dataclasses import dataclass, field
+from typing import Any, Callable, Optional
+
+from . import api
+
+_log = logging.getLogger("dsh_pet_hermes")
+
+#: 右键菜单的 owner：同时也是「更多」里的一级分组名（label 重名时才显示出来）。
+MENU_OWNER = "Hermes 提问"
+
+#: 待处理清单的菜单 owner（手动切会话用）。
+INBOX_OWNER = "Hermes 待处理"
+
+#: 菜单项上限，与 dsh-pet 的 ``host/menu.ts`` 的 LABEL_MAX 一致（超了整批注册都会被拒）。
+LABEL_MAX = 32
+
+#: 气泡停留时长。真正的收起来自 resolved 钩子，这个数只是「钩子没来」时的兜底。
+BUBBLE_MS = 180_000
+
+#: 等 server→client 请求出现的上限：钩子在请求发出去之前触发，得等它落表。
+LOCATE_TIMEOUT = 2.0
+LOCATE_STEP = 0.05
+
+#: 菜单长轮询的挂起时长；一次挂起 = 一次本机请求，比死循环轮询省得多。
+MENU_WAIT_MS = 400
+
+#: 没有待处理项时的空转间隔。
+IDLE_S = 0.2
+
+#: 气泡里问句的最大长度（桌面气泡只有一两行，再长会被截断）。
+QUESTION_MAX = 60
+
+#: 只桥这三种；``approval``（危险命令确认）留给终端自己的提示，桌宠不掺和。
+KINDS = ("clarify", "sudo", "secret")
+
+#: 桌宠点完选项后那句确认气泡挂多久。
+DONE_MS = 4_000
+
+
+def _clip(text: str, limit: int = QUESTION_MAX) -> str:
+    """按码点截断并补省略号；空白先压成单个空格（气泡只有一两行）。"""
+    flat = " ".join(str(text or "").split())
+    return flat if len(flat) <= limit else flat[: max(0, limit - 1)] + "…"
+
+
+def _menu_labels(choices: list[str]) -> list[tuple[str, str]]:
+    """把选项原文收成菜单 label：``[(label, 原文)]``。
+
+    label 超长就截断并补省略号；截断后撞车的加 ``(2)``、``(3)`` 区分——菜单是整体覆盖语义，
+    同一 owner 内 label 重复会被去重，去重掉的选项就等于从菜单里消失了。
+    """
+    out: list[tuple[str, str]] = []
+    used: set[str] = set()
+    for choice in choices:
+        full = " ".join(str(choice or "").split())
+        if not full:
+            continue
+        label = full if len(full) <= LABEL_MAX else full[: LABEL_MAX - 1] + "…"
+        unique, index = label, 1
+        while unique in used:  # 撞车了就加序号，序号本身也受 32 字符限制
+            index += 1
+            suffix = f"…({index})"
+            unique = label[: LABEL_MAX - len(suffix)] + suffix
+        used.add(unique)
+        out.append((unique, full))
+    return out
+
+
+def _first_question(item: "_Item") -> str:
+    """这条请求的第一道题面：会话标题与待处理清单都用它当名字。"""
+    for question in item.questions:
+        text = str(question.get("question") or "").strip()
+        if text:
+            return text
+    return ""
+
+
+# ── 网关侧的 clarify 请求表 ──────────────────────────────────────────────
+
+
+@dataclass(frozen=True)
+class Located:
+    """一个已经落在网关请求表里的 clarify 请求（只读快照）。"""
+
+    request_id: str
+    session_id: str
+    questions: tuple[dict[str, Any], ...]
+    batch: bool
+
+
+def _server_requests() -> Any:
+    """网关进程里的 server→client 请求表；不在网关里就是 None（一次性 CLI 不接这条桥）。"""
+    try:
+        from gateway import session_server_requests  # type: ignore
+
+        return session_server_requests
+    except Exception:  # noqa: BLE001 - 老版本宿主 / 非网关进程都没有这个模块
+        return None
+
+
+class _GatewayResolver:
+    """在网关进程里定位一个 clarify 请求，并按里面的题目作答。
+
+    和原生面板做的是同一件事：批量的请求逐题 ``clarify.lock``（最后一题锁上即结），
+    非批量的直接回一帧答案。
+    """
+
+    def locate(self, session_id: str) -> Optional[Located]:
+        """找这个会话正在等的 clarify；找不到 / 有歧义都返回 None。"""
+        module = _server_requests()
+        if module is None:
+            return None
+        with module._lock:
+            candidates = [(rid, pending) for rid, pending in module._open.items()
+                          if pending.method == "clarify"]
+        if not candidates:
+            return None
+        exact = [(rid, pending) for rid, pending in candidates
+                 if session_id and pending.session_id == session_id]
+        if len(exact) == 1:
+            request_id, pending = exact[0]
+        elif len(candidates) == 1:
+            request_id, pending = candidates[0]
+        else:
+            return None  # 多个会话同时提问，分不清是谁的：宁可不接
+        questions = tuple(entry for entry in (pending.params.get("questions") or [])
+                          if isinstance(entry, dict))
+        return Located(request_id, str(pending.session_id or ""), questions, pending.qids is not None)
+
+    def lock(self, located: Located, question_id: str, answer: str) -> Optional[list[str]]:
+        """锁一题的答案；返回还没答的 qid（空列表 = 这次请求已经结掉了），None = 请求不在了。"""
+        module = _server_requests()
+        if module is None:
+            return None
+        try:
+            return module.lock_answer(located.request_id, question_id, answer,
+                                      session_ok=_same_session(located))
+        except ValueError:  # 题目 id 对不上：请求已经被别的路径改掉了
+            return None
+
+    def settle(self, located: Located, question_id: str, answer: str) -> bool:
+        """非批量请求：直接回一帧 ``{answers, outcome}``，形状与原生面板回的一样。"""
+        module = _server_requests()
+        if module is None:
+            return False
+        frame = {
+            "jsonrpc": "2.0",
+            "id": located.request_id,
+            "result": {"answers": {question_id: answer}, "outcome": "submitted"},
+        }
+        try:
+            return bool(module.resolve(frame, session_ok=_same_session(located)))
+        except Exception:  # noqa: BLE001 - 请求已结：答案放弃即可，别把工作线程带崩
+            return False
+
+
+def _same_session(located: Located) -> Callable[[str, Any], bool]:
+    """只认这次请求自己的会话：请求表是进程级的，别的 profile 的同名会话不该被代答。"""
+
+    def ok(session_id: Any, _events: Any = None) -> bool:
+        return not located.session_id or str(session_id or "") == located.session_id
+
+    return ok
+
+
+def menu_owner(item: "_Item") -> str:
+    """这条请求的菜单 owner：同一时刻只挂一个，迟到的点击按 owner 就能判废。"""
+    return item.owner or MENU_OWNER
+
+
+def _profile_id() -> str:
+    """当前 Gateway 的 profile 身份（profile 名 = HERMES_HOME 的末段）。
+
+    ``session_id`` 只在 profile 内唯一，所以身份键必须带上它。
+    """
+    try:
+        from hermes_constants import get_hermes_home  # type: ignore
+
+        return os.path.basename(str(get_hermes_home())) or "default"
+    except Exception:  # noqa: BLE001 - 老版本 / 非 Hermes 进程
+        return ""
+
+
+# ── 桥本体 ────────────────────────────────────────────────────────────
+
+
+@dataclass
+class _Item:
+    """一次等待中的人机输入在桌宠这边的投影。"""
+
+    kind: str
+    request_id: str
+    session_id: str = ""
+    session_key: str = ""
+    platform: str = ""
+    prompt: str = ""
+    questions: list[dict[str, Any]] = field(default_factory=list)
+    located: bool = False
+    srq: str = ""
+    batch: bool = False
+    #: 已经锁上的答案（qid → 选项原文）
+    locked: dict[str, str] = field(default_factory=dict)
+    #: 当前挂出去的菜单：label → (qid, 选项原文)
+    menu: dict[str, tuple[str, str]] = field(default_factory=dict)
+    pet: str = ""
+    #: 这个答案是桌宠自己给的：气泡留着当回执，不跟着 resolved 一起清掉。
+    self_answered: bool = False
+    outcome: str = ""
+    # ── 多会话身份（3.5 的完整身份键：profile + session + request + question）──
+    profile_id: str = ""
+    #: 请求创建时间（FIFO 用）；钩子一到就记，不看谁先摆上桌宠。
+    created: float = 0.0
+    #: 上前台时分配的代次：菜单 owner 带上它，迟到点击不会算到后来的请求头上。
+    generation: int = 0
+    #: 这条请求的菜单 owner（每代一个，点错了也认得出来是谁的）。
+    owner: str = ""
+    active: bool = False
+
+
+class HumanInputBridge:
+    """钩子 → 队列 → 后台线程 → （气泡 + 菜单 + 答案）的单向桥。"""
+
+    def __init__(self, sidecar: Any, *, resolver: Any = None) -> None:
+        self._sidecar = sidecar
+        self._resolver = resolver if resolver is not None else _GatewayResolver()
+        self._queue: "queue.Queue[tuple[str, str]]" = queue.Queue(maxsize=64)
+        self._lock = threading.Lock()
+        #: request_id → _Item（正在等待回答的那几次）
+        self._items: dict[str, _Item] = {}
+        self._pet: Optional[str] = None
+        #: 当前挂着菜单/气泡的那条请求（台面上只有一条，规则 A/B）
+        self._active: Optional[str] = None
+        self._generation = 0
+        #: 「Hermes 待处理」菜单：label → request_id（手动切会话用，规则 C）
+        self._inbox: dict[str, str] = {}
+        #: session_key → 会话状态（3.1 的 SessionState）
+        self._sessions: dict[str, dict[str, Any]] = {}
+        self._menu_owner: Optional[tuple[str, str]] = None
+        self._thread: Optional[threading.Thread] = None
+        self._stop = threading.Event()
+
+    # ── 钩子回调：只记一笔 + 入队，立即返回 ────────────────────────────
+    def on_request(self, *, kind: Any = "", request_id: Any = "", session_id: Any = None,
+                   session_key: Any = None, platform: Any = None, prompt: Any = "",
+                   **kwargs: Any) -> None:
+        """Hermes 要拦住等人输入了：记下这一次，交给后台线程去摆到桌宠上。"""
+        name = str(kind or "").strip()
+        rid = str(request_id or "").strip()
+        if name not in KINDS or not rid:
+            return
+        item = _Item(
+            kind=name,
+            request_id=rid,
+            profile_id=_profile_id(),
+            created=time.time(),
+            session_id=str(session_id or ""),
+            session_key=str(session_key or ""),
+            platform=str(platform or ""),
+            prompt=str(prompt or ""),
+        )
+        with self._lock:
+            self._items[rid] = item
+        self._enqueue("open", rid)
+
+    def on_resolved(self, *, kind: Any = "", request_id: Any = "", outcome: Any = "", **kwargs: Any) -> None:
+        """这次人机输入结束了（谁答的都一样）：气泡与菜单一起收掉。"""
+        rid = str(request_id or "").strip()
+        if not rid:
+            return
+        with self._lock:
+            item = self._items.get(rid)
+        if item is None:
+            return
+        item.outcome = str(outcome or "")
+        self._enqueue("close", rid)
+
+    def stop(self) -> None:
+        """停掉后台线程（插件卸载 / 进程退出时收尾，幂等）。"""
+        self._stop.set()
+
+    # ── 后台线程 ──────────────────────────────────────────────────────
+    def _enqueue(self, what: str, request_id: str) -> None:
+        self._ensure_thread()
+        try:
+            self._queue.put_nowait((what, request_id))
+        except queue.Full:  # 队列满 = 后台线程卡住了，丢掉这次也不该拖垮钩子
+            _log.debug("dsh-pet 人机输入队列已满，丢弃 %s", request_id)
+
+    def _ensure_thread(self) -> None:
+        with self._lock:
+            if self._stop.is_set():
+                return
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._thread = threading.Thread(target=self._loop, name="dsh-pet-human-input", daemon=True)
+            self._thread.start()
+
+    def _loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                job = self._queue.get(timeout=IDLE_S)
+            except queue.Empty:
+                job = None
+            if job is not None:
+                try:
+                    self._apply(*job)
+                except Exception:  # noqa: BLE001 - 一次失败不该让整条桥停摆
+                    _log.warning("dsh-pet 人机输入处理失败", exc_info=True)
+            try:
+                self._sweep()
+            except Exception:  # noqa: BLE001
+                _log.debug("dsh-pet 菜单轮询失败", exc_info=True)
+
+    def _apply(self, what: str, request_id: str) -> None:
+        with self._lock:
+            item = self._items.get(request_id)
+        if item is None:
+            return
+        if what == "close":
+            self._close(item)
+        elif what == "open":
+            self._open(item)
+
+    # ── 打开一次提示 ──────────────────────────────────────────────────
+    def _open(self, item: _Item) -> None:
+        runtime = self._sidecar.current()
+        if runtime is None:
+            return  # 桌宠没跑：什么都不做，原生界面照常
+        pet = self._pet_id(runtime)
+        if not pet:
+            return
+        item.pet = pet
+        self._session_state(item)
+        if item.kind != "clarify":
+            self._say(runtime, item, _notice_text(item))
+            return
+        # 规则 A：台面上已经有在处理的请求时不换人，新请求只进队列
+        self._pump(runtime)
+        located = self._locate(item)
+        if located is None:
+            if self._active == item.request_id:
+                self._say(runtime, item, _ask_text(_clip(item.prompt), 0, 0))
+            _log.debug("dsh-pet 没有找到 clarify 请求（session=%s），只提示不接答", item.session_id)
+            return
+        if self._active == item.request_id:
+            self._refresh(runtime)
+        else:
+            self._register_inbox(runtime)  # 后台请求进清单，用户点一下就能切过去
+
+    # ── 多会话：会话状态 / 全局 Inbox / 前台调度（3.1–3.3）────────────
+    def _session_state(self, item: _Item) -> dict[str, Any]:
+        """这条请求所属会话的状态；身份键是 ``profile + session``，不是裸 session_id。"""
+        key = f"{item.profile_id}|{item.session_key or item.session_id}"
+        state = self._sessions.get(key)
+        if state is None:
+            state = {
+                "profile_id": item.profile_id,
+                "session_id": item.session_id,
+                "session_key": item.session_key,
+                "title": _clip(_first_question(item) or item.prompt, 24),
+                "status": "waiting",
+                "pending": [],
+                "last_event_time": time.time(),
+                "last_user_activity": item.created or time.time(),
+            }
+            self._sessions[key] = state
+        if item.request_id not in state["pending"]:
+            state["pending"].append(item.request_id)
+        state["status"] = "waiting"
+        state["last_event_time"] = time.time()
+        return state
+
+    def inbox(self) -> list[dict[str, Any]]:
+        """全局待处理队列（FIFO）：给测试与将来的管理面板读。"""
+        with self._lock:
+            items = sorted(self._items.values(), key=lambda entry: entry.created)
+            active = self._active
+        out = []
+        for item in items:
+            state = self._sessions.get(f"{item.profile_id}|{item.session_key or item.session_id}") or {}
+            out.append({
+                "request_id": item.request_id,
+                "profile_id": item.profile_id,
+                "session_id": item.session_id,
+                "session_key": item.session_key,
+                "title": state.get("title") or "",
+                "status": state.get("status") or "waiting",
+                "kind": item.kind,
+                "question": _first_question(item) or _clip(item.prompt, 40),
+                "active": item.request_id == active,
+                "created": item.created,
+            })
+        return out
+
+    def _pump(self, runtime: Any) -> None:
+        """台面上永远只有一条：没有在显示的，就按 FIFO 拿最早那条（规则 B）。"""
+        with self._lock:
+            if self._active and self._active in self._items:
+                return
+            pending = sorted((entry for entry in self._items.values() if entry.kind == "clarify"),
+                             key=lambda entry: entry.created)
+        if pending:
+            self._activate(runtime, pending[0])
+
+    def _activate(self, runtime: Any, item: _Item) -> None:
+        """把一条请求摆上前台：新代次 = 新 owner，旧菜单的迟到点击就此失效。"""
+        with self._lock:
+            self._generation += 1
+            item.generation = self._generation
+            item.owner = f"{MENU_OWNER}·{item.generation}"
+            item.active = True
+            self._active = item.request_id
+        self._refresh(runtime)
+
+    def _refresh(self, runtime: Any) -> None:
+        """重画前台：当前题面 + 选项菜单 + 待处理清单。"""
+        with self._lock:
+            item = self._items.get(self._active) if self._active else None
+        if item is None:
+            return
+        self._show_next(runtime, item)
+        self._register_inbox(runtime)
+
+    def _focus(self, runtime: Any, request_id: str) -> None:
+        """手动切前台（规则 C）：只改展示，不动任何会话的执行状态。"""
+        with self._lock:
+            item = self._items.get(request_id)
+            if item is None or item.kind != "clarify":
+                return
+            previous = self._items.get(self._active) if self._active else None
+            if previous is item:
+                return
+            self._generation += 1
+            item.generation = self._generation
+            item.owner = f"{MENU_OWNER}·{item.generation}"
+            item.active = True
+            self._active = request_id
+        if previous is not None:
+            self._drop_menu(runtime, previous)
+            previous.menu = {}
+        self._refresh(runtime)
+
+    def _register_inbox(self, runtime: Any) -> None:
+        """「Hermes 待处理」：别的会话还有几条等着，点一下就切过去。"""
+        with self._lock:
+            others = sorted((entry for entry in self._items.values()
+                             if entry.kind == "clarify" and entry.request_id != self._active),
+                            key=lambda entry: entry.created)
+        if not others:
+            self._drop_inbox(runtime)
+            return
+        labels: list[str] = []
+        mapping: dict[str, str] = {}
+        for index, entry in enumerate(others[:20]):
+            state = self._sessions.get(f"{entry.profile_id}|{entry.session_key or entry.session_id}") or {}
+            label = f"{index + 1}. {_clip(state.get('title') or '待处理', 20)}"
+            labels.append(label)
+            mapping[label] = entry.request_id
+        with self._lock:
+            self._inbox = mapping
+        self._request(runtime, "POST", "/menu/item", token=runtime.token,
+                      payload={"owner": INBOX_OWNER, "labels": labels, "target": "both"}, timeout=1.5)
+
+    def _drop_inbox(self, runtime: Any) -> None:
+        with self._lock:
+            had, self._inbox = bool(self._inbox), {}
+        if not had:
+            return
+        path = "/menu/item?" + urllib.parse.urlencode({"owner": INBOX_OWNER})
+        self._request(runtime, "DELETE", path, token=runtime.token, timeout=1.5)
+
+    def _locate(self, item: _Item) -> Optional[Located]:
+        """等 server→client 请求出现在表里：钩子先于发请求触发。"""
+        deadline = time.monotonic() + LOCATE_TIMEOUT
+        while True:
+            found = self._resolver.locate(item.session_id)
+            if found is not None:
+                item.located = True
+                item.srq = found.request_id
+                item.batch = found.batch
+                item.questions = list(found.questions)
+                return found
+            if time.monotonic() >= deadline or self._stop.is_set():
+                return None
+            time.sleep(LOCATE_STEP)
+
+    def _show_next(self, runtime: Any, item: _Item) -> None:
+        """把下一道还没答的题摆上台面（题面进气泡，选项进右键菜单）。"""
+        question = next((q for q in item.questions if str(q.get("qid") or "") not in item.locked), None)
+        if question is None:
+            self._drop_menu(runtime, item)
+            item.menu = {}
+            return
+        qid = str(question.get("qid") or "")
+        index = [str(q.get("qid") or "") for q in item.questions].index(qid) + 1
+        total = len(item.questions)
+        text = _clip(str(question.get("question") or ""))
+        choices = [str(choice) for choice in (question.get("choices") or []) if str(choice or "").strip()]
+        if not choices:
+            item.menu = {}
+            self._drop_menu(runtime, item)
+            self._say(runtime, item, _ask_text(text, index, total) + "（开放式，去 Hermes 界面答）")
+            return
+        labels = _menu_labels(choices)
+        ok = self._register_menu(runtime, item, [label for label, _ in labels])
+        if not ok:
+            item.menu = {}
+            self._say(runtime, item, _ask_text(text, index, total) + "（去 Hermes 界面答）")
+            return
+        item.menu = {label: (qid, full) for label, full in labels}
+        pending = len([entry for entry in self._items.values() if entry.kind == "clarify"])
+        hint = f"（共 {pending} 条待处理）" if pending > 1 else ""
+        self._say(runtime, item, _ask_text(text, index, total) + hint + " · 右键我选")
+
+    # ── 菜单轮询与作答 ────────────────────────────────────────────────
+    def _sweep(self) -> None:
+        """前台菜单挂一次长轮询，顺手把点过的标签交回去；待处理清单点一下就切前台。"""
+        if self._stop.is_set():
+            return
+        with self._lock:
+            item = self._items.get(self._active) if self._active else None
+            inbox = dict(self._inbox)
+        if (item is None or not item.menu) and not inbox:
+            time.sleep(IDLE_S)
+            return
+        runtime = self._sidecar.current()
+        if runtime is None:
+            return
+        if item is not None and item.menu:
+            owner = menu_owner(item)
+            for label in self._poll(runtime, owner, MENU_WAIT_MS):
+                self._answer(runtime, item, label, owner)
+        if inbox and not self._stop.is_set():
+            for label in self._poll(runtime, INBOX_OWNER, 0):
+                request_id = self._inbox.get(label)
+                if request_id:
+                    self._focus(runtime, request_id)
+
+
+    def _poll(self, runtime: Any, owner: str, wait_ms: int) -> list[str]:
+        """问宿主「这个 owner 有什么被点了」，返回被点过的 label。"""
+        path = "/menu/events?" + urllib.parse.urlencode({"owner": owner, "wait": wait_ms})
+        status, data = self._request(
+            runtime, "GET", path, token=runtime.token, timeout=wait_ms / 1000.0 + 2.0
+        )
+        if status != 200 or not isinstance(data, dict) or not data.get("ok"):
+            reason = (data or {}).get("reason") if isinstance(data, dict) else None
+            if reason == "unknown-owner":  # 菜单被清掉了（宿主重启 / 别人注销）：别再空转
+                with self._lock:
+                    for entry in self._items.values():
+                        if menu_owner(entry) == owner:
+                            entry.menu = {}
+                    if owner == INBOX_OWNER:
+                        self._inbox = {}
+            return []
+        events = data.get("events")
+        if not isinstance(events, dict):
+            return []
+        return [label for label, pet in events.items() if pet]
+
+
+    def _answer(self, runtime: Any, item: _Item, label: str, owner: str = "") -> None:
+        """桌宠点了一个选项：把这个答案交给网关，等于原生面板点了一下。"""
+        if owner and owner != menu_owner(item):
+            return  # 上一代菜单的迟到点击：绝不能拿去答别的请求
+        if item.request_id != self._active:
+            return  # 只有摆在前台的那条能被作答（规则 A / C）
+        qid, full = item.menu.get(label, ("", ""))
+        if not qid:
+            return  # 上一拍的过期点击
+        located = Located(item.srq, item.session_id, tuple(item.questions), item.batch)
+        remaining: Optional[list[str]]
+        if item.batch:
+            remaining = self._resolver.lock(located, qid, full)
+        else:
+            settled = self._resolver.settle(located, qid, full)
+            remaining = [] if settled else None
+        if remaining is None:
+            self._close(item)  # 请求已经没了（原生界面先答 / 超时）：收拾干净
+            return
+        item.locked[qid] = full
+        if remaining:
+            self._show_next(runtime, item)  # 还有题：换下一题接着问
+            self._register_inbox(runtime)
+            return
+        # 最后一题锁上：网关自己会把请求结掉、原任务接着跑
+        item.self_answered = True
+        item.menu = {}
+        self._drop_menu(runtime, item)
+        self._say(runtime, item, f"✅ 已选：{_clip(full, 24)}", duration=DONE_MS)
+        item.outcome = "submitted"
+        self._forget(item)
+        with self._lock:
+            if self._active == item.request_id:
+                self._active = None
+        self._pump(runtime)
+        self._register_inbox(runtime)
+
+
+    # ── 收起 ──────────────────────────────────────────────────────────
+    def _close(self, item: _Item) -> None:
+        """resolved 钩子到了（谁答的都一样）：菜单撤掉，气泡也收起来。"""
+        runtime = self._sidecar.current()
+        # 非 clarify 的提示没有「前台」概念，它们的气泡永远该由自己收掉
+        was_active = item.request_id == self._active or item.kind != "clarify"
+        if runtime is not None and item.pet:
+            self._drop_menu(runtime, item)
+            if was_active and not item.self_answered:
+                self._clear(runtime, item)
+        item.menu = {}
+        item.active = False
+        self._forget(item)
+        if was_active:
+            with self._lock:
+                if self._active == item.request_id:
+                    self._active = None
+            if runtime is not None:
+                self._pump(runtime)  # 规则 B：下一条最早的顶上
+                self._register_inbox(runtime)
+
+
+    def _forget(self, item: _Item) -> None:
+        key = f"{item.profile_id}|{item.session_key or item.session_id}"
+        with self._lock:
+            if self._items.get(item.request_id) is item:
+                self._items.pop(item.request_id, None)
+            state = self._sessions.get(key)
+            if state is not None:
+                state["pending"] = [rid for rid in state["pending"] if rid != item.request_id]
+                if not state["pending"]:
+                    state["status"] = "idle"
+                state["last_event_time"] = time.time()
+
+
+    # ── 桌宠端点 ──────────────────────────────────────────────────────
+    def _request(self, runtime: Any, method: str, path: str, **kwargs: Any) -> tuple[int, Any]:
+        """本机请求的唯一出口：连不上就当没这回事（桌宠不该拖累 Hermes）。"""
+        try:
+            return api.request(runtime.port, method, path, **kwargs)
+        except OSError:
+            return 0, None
+
+    def _pet_id(self, runtime: Any) -> Optional[str]:
+        """要投喂哪一只：端点上真实存在的第一只（``?pet=`` 必填，没有缺省值）。
+
+        ``/state`` 的 ``pets`` 只有在某个叶子被写过之后才有条目，所以启动后第一句话必须靠
+        ``/config`` 那份成品配置：它的形状是 ``{条目: {..., pets: [{id, display, ...}]}}``
+        （条目不是 ``pets`` 数组，别按 ``data["pets"]`` 找）。多只宠物时优先挑能显示在桌面的那只。
+        """
+        if self._pet is not None:
+            return self._pet
+        status, data = self._request(runtime, "GET", "/state", token=runtime.token, timeout=1.0)
+        pets = data.get("pets") if isinstance(data, dict) else None
+        if isinstance(pets, dict):
+            for name in pets:
+                self._pet = str(name)
+                return self._pet
+        status, data = self._request(runtime, "GET", "/config", token=runtime.token, timeout=3.0)
+        ids: list[tuple[str, str]] = []
+        if isinstance(data, dict):
+            for entry in data.values():
+                if not isinstance(entry, dict):
+                    continue
+                for pet in entry.get("pets") or []:
+                    if isinstance(pet, dict) and str(pet.get("id") or "").strip():
+                        ids.append((str(pet["id"]), str(pet.get("display") or "")))
+        for pet_id, display in ids:
+            if display in ("desktop", "both"):
+                self._pet = pet_id
+                return self._pet
+        if ids:
+            self._pet = ids[0][0]
+        return self._pet
+
+    def _say(self, runtime: Any, item: _Item, text: str, *, duration: int = BUBBLE_MS) -> None:
+        """写一句话进气泡（走 /broadcast：不生成、不限长、只显示）。"""
+        if not item.pet or not text.strip():
+            return
+        path = "/broadcast?" + urllib.parse.urlencode({"pet": item.pet, "surface": "any"})
+        self._request(runtime, "POST", path, token=runtime.token,
+                      payload={"text": text, "duration": duration, "anim": False}, timeout=1.5)
+
+    def _clear(self, runtime: Any, item: _Item) -> None:
+        """收起还在显示的那句话；只动说话气泡，余额/工作状态一概不碰。"""
+        if not item.pet:
+            return
+        path = "/bubble/clear?" + urllib.parse.urlencode({"pet": item.pet, "surface": "any"})
+        self._request(runtime, "POST", path, token=runtime.token, timeout=1.5)
+
+    def _register_menu(self, runtime: Any, item: _Item, labels: list[str]) -> bool:
+        """注册（整体覆盖）这一组选项；owner 全模块共用一个。"""
+        payload = {"owner": menu_owner(item), "labels": labels, "target": "both"}
+        status, data = self._request(runtime, "POST", "/menu/item", token=runtime.token,
+                                     payload=payload, timeout=1.5)
+        ok = status == 200 and isinstance(data, dict) and data.get("ok") is True
+        if ok:
+            with self._lock:
+                self._menu_owner = (item.request_id, menu_owner(item))
+        else:
+            _log.debug("dsh-pet 菜单注册失败：%s %s", status, data)
+        return ok
+
+    def _drop_menu(self, runtime: Any, item: _Item) -> None:
+        """注销自己注册的那组选项；owner 已被别的请求接管就不动它。"""
+        with self._lock:
+            if self._menu_owner != (item.request_id, menu_owner(item)):
+                return
+            self._menu_owner = None
+        path = "/menu/item?" + urllib.parse.urlencode({"owner": menu_owner(item)})
+        self._request(runtime, "DELETE", path, token=runtime.token, timeout=1.5)
+
+
+def _ask_text(question: str, index: int, total: int) -> str:
+    """题面气泡：多题时带上序号，空题面不空着。"""
+    head = question or "（无题面）"
+    if total > 1 and index:
+        return f"❓ {index}/{total} {head}"
+    return f"❓ {head}"
+
+
+def _notice_text(item: _Item) -> str:
+    """sudo / secret 的提示：只说「去原生界面输入」，值不经过这里。"""
+    if item.kind == "sudo":
+        command = _clip(item.prompt)
+        if command:
+            return f"🔒 sudo 密码：{command}（在 Hermes 界面输入）"
+        return "🔒 需要 sudo 密码（在 Hermes 界面输入）"
+    return "🔑 Hermes 需要密钥（在 Hermes 界面输入）"
