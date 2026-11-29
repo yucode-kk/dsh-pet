@@ -2,7 +2,7 @@ openapi: 3.1.0
 
 info:
   title: dsh-pet HTTP API
-  version: 0.4.7
+  version: 0.5.0
   summary: DSH 桌宠插件的宿主 HTTP 接口
   description: |
     dsh-pet 的宿主（host）半侧通过 DSH 的 `webServer` 服务注册**一条前缀路由** `/dsh-pet-7340`，
@@ -2808,6 +2808,252 @@ paths:
               schema:
                 type: string
 
+  /dsh-pet-7340/hermes/action:
+    post:
+      tags: [Action]
+      operationId: submitHermesInteractionAction
+      summary: 提交一条结构化操作（panel → 宿主）
+      description: |
+        `outcome: accepted` **只代表宿主收下了**，不代表 Hermes 已经作答：真正的结算在
+        Python 桥那侧（它按完整身份核对后走和右键菜单同一条 `clarify` 路径）。
+
+        `action_id` 幂等：同一条动作重投只会拿到 `duplicate`，不会答两次。
+        闸门（任一不过就是 `stale` / `rejected`）：
+
+        - `bridge_epoch` 必须与当前快照一致（Gateway 重启后的旧面板一律失效）；
+        - `revision` 与当前快照最多差 1（拿旧界面点新题会被拒）；
+        - `answer` 的 `request_id` 必须还在快照里，`question_id` 必须是当前那道题
+          （上一题的选项不能答下一题）；
+        - `status: native_only` 的请求只能去原生界面答。
+
+        `message` 里是机器可读的原因：`bridge-epoch` / `revision-lag` / `revision-ahead` /
+        `request-gone` / `question-moved` / `native-only` / `busy`（邮箱满，不静默丢）。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [action_id, bridge_epoch, revision, profile_id, session_id, kind]
+              properties:
+                action_id: { type: string, maxLength: 96 }
+                bridge_epoch: { type: string }
+                revision: { type: integer, minimum: 0 }
+                profile_id: { type: string }
+                session_id: { type: string }
+                kind:
+                  type: string
+                  enum: [answer, focus, pin, unpin]
+                request_id: { type: string, description: answer / focus 必填。 }
+                question_id: { type: string, description: answer 必填。 }
+                option_id:
+                  type: string
+                  description: answer 必填，形如 `qid:position`（位置对应快照里的 options 顺序）。
+      responses:
+        '200':
+          description: 即时结论
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, outcome]
+                properties:
+                  ok: { type: boolean }
+                  outcome:
+                    type: string
+                    enum: [accepted, duplicate, stale, rejected, unavailable]
+                  message: { type: string }
+
+  /dsh-pet-7340/hermes/actions:
+    get:
+      tags: [State]
+      operationId: takeHermesInteractionActions
+      summary: 唯一消费者取走待办动作（读取即消费）
+      description: |
+        只有当前快照租约的持有人能取：`?lease=` 对不上就回 `ok:false, reason:no-lease`
+        （Gateway 重启后老消费者取不到任何东西）。取走即清空，不重投——动作是一次性的用户
+        操作，不是消息队列。
+      parameters:
+        - name: lease
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: 这一批动作
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, actions, pending]
+                properties:
+                  ok: { type: boolean }
+                  actions:
+                    type: array
+                    items: { type: object }
+                  pending: { type: integer, minimum: 0 }
+                  reason: { type: string }
+
+  /dsh-pet-7340/hermes/action-receipts:
+    get:
+      tags: [State]
+      operationId: readHermesActionReceipts
+      summary: 读取最近的操作回执
+      description: |
+        `submitted` = 桥真的把答案交给了 Gateway；`rejected` = 对不上号 / 已答过；
+        `resolved` = 收到了原生 resolved 钩子。回执只留最近 128 条，用来纠正面板上
+        「已点但没生效」的按钮状态。
+      responses:
+        '200':
+          description: 回执列表
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, receipts]
+                properties:
+                  ok: { type: boolean }
+                  receipts:
+                    type: array
+                    maxItems: 128
+                    items:
+                      type: object
+                      required: [action_id, status, at]
+                      properties:
+                        action_id: { type: string }
+                        status:
+                          type: string
+                          enum: [submitted, resolved, rejected, unknown]
+                        at: { type: number }
+                        detail: { type: string }
+    post:
+      tags: [Action]
+      operationId: recordHermesActionReceipts
+      summary: 写回操作回执（Python 桥用）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [receipts]
+              properties:
+                receipts:
+                  type: array
+                  maxItems: 64
+                  items: { type: object }
+      responses:
+        '200':
+          description: 收下几条
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, saved]
+                properties:
+                  ok: { type: boolean, const: true }
+                  saved: { type: integer, minimum: 0 }
+
+  /dsh-pet-7340/hermes/lease:
+    post:
+      tags: [Action]
+      operationId: issueHermesInteractionLease
+      summary: 领取 Interaction 快照的发布租约
+      description: |
+        Hermes 插件的 Python 桥每次启动（含 Gateway 重启后重新拉起）先来这里换一枚租约，
+        之后每次 `POST /hermes/snapshot` 都必须带上它。**新租约让旧租约立刻作废**：老进程
+        手里的租约再发快照只会拿到 `outcome: stale`，不会覆盖新进程的状态。
+
+        租约有效期 10 分钟，期间可以反复发布；生产者退出时调 `POST /hermes/snapshot` 结束
+        或直接不管——快照 30 秒没有续期就自动变成「不可用」。
+
+        这一族端点**都要进程令牌**（`x-dsh-pet-token`）：题面、选项与请求身份不进任何
+        无需令牌的公开路径。
+      responses:
+        '200':
+          description: 租约
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, lease]
+                properties:
+                  ok: { type: boolean, const: true }
+                  lease:
+                    type: string
+                    description: 发布凭据，只在内存里，重启即换。
+                    example: 6f1c2b7e-4d0a-4c33-9a5e-82b0f1d3c7a9
+
+  /dsh-pet-7340/hermes/snapshot:
+    get:
+      tags: [State]
+      operationId: readHermesInteractionSnapshot
+      summary: 读取当前 Interaction 快照（完整题面在这里，不在 /state）
+      description: |
+        面板拿到的 `/state.sections.hermesInteraction = { available, revision }` 只是一枚信号
+        叶子：counter 变了说明有新版，再来这里私有拉取题面。
+
+        `available:false` 表示没有快照或生产者超过 30 秒没续期——此时本地缓存一律不可信，
+        面板应禁用作答并提示「等 Hermes 那边恢复」。截断过的快照带 `truncated:true`，
+        被截断的请求不应当成完整题面展示。
+      responses:
+        '200':
+          description: 快照或「不可用」
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, available, revision, age_ms]
+                properties:
+                  ok: { type: boolean, const: true }
+                  available: { type: boolean }
+                  revision: { type: integer, minimum: 0 }
+                  age_ms: { type: number, description: 距最后一次发布活了多久（毫秒）。 }
+                  snapshot:
+                    $ref: '#/components/schemas/HermesInteractionSnapshot'
+    post:
+      tags: [Action]
+      operationId: publishHermesInteractionSnapshot
+      summary: 发布 Interaction 快照（生产者用）
+      description: |
+        判定顺序：租约对不对得上 → 快照形状与版本认不认 → 版本有没有倒退。三道全过才覆盖。
+
+        返回的 `outcome`：`accepted`（已生效）/ `duplicate`（同代次同版本，只续期）/
+        `stale`（租约失效或版本倒退，快照没动）/ `rejected`（形状或版本不认）。
+
+        **业务结论一律 200**：调用方按 `outcome` 决定是重领租约还是补一版，不是 HTTP 错误。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [lease, epoch, revision, snapshot]
+              properties:
+                lease: { type: string }
+                epoch:
+                  type: string
+                  description: 桥实例代次（8–16 位 ASCII hex）。换代次 = 新进程，revision 可以重置。
+                  example: e906f7e1ba47
+                revision: { type: integer, minimum: 0 }
+                snapshot:
+                  $ref: '#/components/schemas/HermesInteractionSnapshot'
+      responses:
+        '200':
+          description: 发布结论
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, outcome, revision]
+                properties:
+                  ok: { type: boolean, const: true }
+                  outcome:
+                    type: string
+                    enum: [accepted, duplicate, stale, rejected]
+                  revision: { type: integer, minimum: 0 }
+                  message: { type: string }
+
   /dsh-pet-7340/menu/item:
     post:
       tags: [Action]
@@ -3257,6 +3503,78 @@ components:
             $ref: "#/components/schemas/FailureResponse"
 
   schemas:
+    HermesInteractionSnapshot:
+      type: object
+      description: |
+        Hermes 那边所有会话与待处理请求的一致投影。一次只发布一版（整体替换，不做增量）。
+        题面与选项只在这里出现；`/state` 里只有 `{ available, revision }` 信号叶子。
+      required: [version, bridge_epoch, revision, sessions, requests, pending_total, truncated,
+                 active_request_id, pinned_session_id]
+      properties:
+        version: { type: integer, const: 1 }
+        bridge_epoch:
+          type: string
+          description: 桥实例的代次。Gateway 重启就换一个，旧 owner 一律失效。
+        revision: { type: integer, minimum: 0 }
+        sessions:
+          type: array
+          maxItems: 256
+          items:
+            type: object
+            required: [profile_id, session_id, title, status, pending_count, last_event_time]
+            properties:
+              profile_id: { type: string }
+              session_id: { type: string }
+              title: { type: string, maxLength: 120 }
+              status:
+                type: string
+                enum: [working, waiting, success, error, unknown]
+              pending_count: { type: integer, minimum: 0 }
+              last_event_time: { type: number }
+        requests:
+          type: array
+          maxItems: 64
+          items:
+            type: object
+            required: [bridge_epoch, profile_id, session_id, request_id, kind, status,
+                       created, active, title, revision]
+            properties:
+              bridge_epoch: { type: string }
+              profile_id: { type: string }
+              session_id: { type: string }
+              request_id: { type: string }
+              kind: { type: string, example: clarify }
+              status:
+                type: string
+                enum: [waiting, submitting, native_only]
+                description: native_only = 只能在 Hermes 原生界面作答（sudo / secret / 开放式问题）。
+              created: { type: number }
+              active: { type: boolean, description: 是否当前摆在前台的那一条。 }
+              title: { type: string, maxLength: 120 }
+              revision: { type: integer, minimum: 0 }
+              question:
+                type: object
+                description: 只有普通 clarify 才有；sudo / secret 不导出题面。
+                required: [question_id, text, index, total, options]
+                properties:
+                  question_id: { type: string }
+                  text: { type: string, maxLength: 2048 }
+                  index: { type: integer, minimum: 1 }
+                  total: { type: integer, minimum: 1 }
+                  options:
+                    type: array
+                    items:
+                      type: object
+                      required: [option_id, label]
+                      properties:
+                        option_id: { type: string }
+                        label: { type: string, maxLength: 512 }
+        pending_total: { type: integer, minimum: 0 }
+        truncated:
+          type: boolean
+          description: 超限被裁剪过。为 true 时被裁掉的请求应转原生处理，不能当成完整题面。
+        active_request_id: { type: [string, 'null'] }
+        pinned_session_id: { type: [string, 'null'] }
     OkResponse:
       type: object
       required: [ok]
