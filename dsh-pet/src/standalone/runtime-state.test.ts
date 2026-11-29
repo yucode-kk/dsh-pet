@@ -14,6 +14,7 @@ test('launcher runtime capability is private and only its owning process removes
       token: 'test-only-capability',
       settingsUrl: 'http://127.0.0.1:31380/standalone-ai/#token=test-only-capability',
       pluginRoot: '/test/plugin',
+      version: '0.5.0-test',
     };
     const release = writeStandaloneRuntime(home, details);
     const file = join(home, 'dsh-pet', 'standalone-runtime.json');
@@ -22,6 +23,7 @@ test('launcher runtime capability is private and only its owning process removes
     assert.equal(state.pid, process.pid);
     assert.equal(state.token, details.token);
     assert.equal(state.pluginRoot, details.pluginRoot);
+    assert.equal(state.version, '0.5.0-test');
     assert.equal(typeof state.startedAt, 'string');
     writeFileSync(file, JSON.stringify({ ...state, pid: process.pid + 1000 }));
     release();
@@ -39,6 +41,7 @@ test('runtime cleanup is idempotent and removes its own manifest', () => {
       token: 'test-only',
       settingsUrl: 'http://127.0.0.1:31380/standalone-ai/',
       pluginRoot: '/test/plugin',
+      version: '0.5.0-test',
     });
     release();
     release();

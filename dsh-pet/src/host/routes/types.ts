@@ -7,6 +7,8 @@
  * @module dsh-pet/src/host/routes/types
  */
 import type { ChatMemoryMessage } from '../chat.ts';
+import type { HermesActionMailbox } from '../hermes-actions.ts';
+import type { HermesInteractionStore } from '../hermes-interaction.ts';
 import type { ConfigPaths } from '../config.ts';
 import type { RouteResult } from '../http.ts';
 import type { PetImageRef } from '../image-attachment.ts';
@@ -73,6 +75,9 @@ export interface PetRouteDeps {
   readonly menuRegistry: MenuRegistry;
   /** 轮询快照（前端 1s 轮询的唯一数据源）。 */
   readonly state: PollStateStore;
+  /** Hermes Interaction 快照投影（带租约的内存态，题面不公开）。 */
+  readonly hermesInteraction: HermesInteractionStore;
+  readonly hermesActions: HermesActionMailbox;
   /** 待办清单（单个 JSON 文件，读改写串行）。 */
   readonly todos: TodoStore;
   /** 工作状态联动快照。 */

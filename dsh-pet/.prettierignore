@@ -2,6 +2,8 @@ lib
 node_modules
 assets
 runtime/electron-helper/shared-core.js
+# 生成物：scripts/build-desktop-baifan.mjs 的 esbuild 输出，格式由生成器决定
+runtime/electron-helper/baifan.js
 cordis.patch.yml
 package-lock.json
 pnpm-lock.yaml

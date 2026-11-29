@@ -12,6 +12,7 @@ export {
   buildMenuTree,
   buildMoreBranch,
   displayMenuBranch,
+  groupHermesMenuItems,
   isNoMirrorAnimation,
   isSleepAllowedAction,
   readMenuItems,

@@ -68,6 +68,17 @@ export function readMenuItems(data: unknown, surface: 'web' | 'desktop'): MenuMo
   return out;
 }
 
+/** 按 Hermes 注册方身份分组，保留原始点击参数及注册顺序。 */
+export function groupHermesMenuItems(items: readonly MenuMoreItem[]): {
+  active: MenuMoreItem[];
+  inbox: MenuMoreItem[];
+} {
+  return {
+    active: items.filter((item) => /^Hermes 提问·[0-9]+$/.test(item.owner)),
+    inbox: items.filter((item) => item.owner === 'Hermes 待处理'),
+  };
+}
+
 /** 「更多」：第三方菜单项的固定容器；没有第三方项时返回 null，菜单里不出现空的「更多」。
  *
  *  层级只按 label 是否重名决定：label 在全部第三方项里唯一 → 直接平铺（`更多 / 弹弓`）；

@@ -112,6 +112,7 @@ class PetSprite {
       this.chatMount.close();
       this.chatMount = null;
     }
+    this.closeHermesInbox();
     this.closeMenu();
     this.stopThrow();
     this.stopDragFollow();

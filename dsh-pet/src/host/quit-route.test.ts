@@ -191,6 +191,37 @@ describe('POST /quit —— 把退出交给宿主停机', () => {
     const r = await call('/dsh-pet-7340/quit', 'PUT');
     assert.equal(r.status, 405);
   });
+
+  test('重复 POST 仍各自回 ok：停机由宿主去幂等，路由不替它记忆状态', async () => {
+    quitReasons.length = 0;
+    const first = await call('/dsh-pet-7340/quit', 'POST');
+    const second = await call('/dsh-pet-7340/quit', 'POST');
+    assert.equal(first.status, 200);
+    assert.equal(second.status, 200);
+    assert.deepEqual(JSON.parse(second.body), { ok: true });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(quitReasons, ['托盘退出', '托盘退出'], '两次点击都要把意图送到宿主，不能被路由吞掉');
+  });
+
+  test('进程已经没了（停机抛错）→ 仍然回 ok，且不炸掉下一次请求', async () => {
+    const boom = (): never => {
+      throw new Error('helper 已经不在了');
+    };
+    hostCtx.shutdownApp = boom;
+    quitReasons.length = 0;
+    try {
+      const r = await call('/dsh-pet-7340/quit', 'POST');
+      assert.equal(r.status, 200, '停机失败不能让请求方拿到 500');
+      assert.deepEqual(JSON.parse(r.body), { ok: true });
+      await new Promise((resolve) => setImmediate(resolve));
+      // 抛错被 setImmediate 里的 try/catch 吞下：宿主还活着，后续请求照常
+      const again = await call('/dsh-pet-7340/quit');
+      assert.equal(again.status, 200);
+      assert.deepEqual(JSON.parse(again.body), { canQuit: true });
+    } finally {
+      hostCtx.shutdownApp = shutdownSpy;
+    }
+  });
 });
 
 describe('桌面端与独立模式的接线（源码守卫：两半各自构建，无法互相 import）', () => {
@@ -208,5 +239,17 @@ describe('桌面端与独立模式的接线（源码守卫：两半各自构建�
     const block = /if \(rest === 'quit'\) \{([\s\S]*?)\n {2}\}/.exec(hostSource);
     assert.ok(block, '宿主必须有 /quit 路由');
     assert.ok(!/syncDesktop/.test(block[1]), '退出不是重启：reload 守卫要求 syncDesktop 恰好 4 次');
+  });
+
+  test('关掉最后一个窗口 = 退出意图：不得因托盘存在而留成僵尸进程', () => {
+    const helper = readSource('../../runtime/electron-helper/main.js');
+    const match = /app\.on\('window-all-closed', \(\) => \{([\s\S]*?)\n\}\);/.exec(helper);
+    if (!match) throw new Error('Helper 必须有 window-all-closed 处理');
+    const body = match[1];
+    // 注释里会提到「旧实现」，只对代码行做判定
+    const code = body.replace(/\/\/[^\n]*/g, '');
+    assert.ok(!/tray\.exists\(\)/.test(code), '托盘在不在都不能拦住退出：那是「窗口没了但进程活着」的来源');
+    assert.match(code, /DSH_PET_IN_PROCESS === '1'/, '应用模式重建窗口时不许退出');
+    assert.match(code, /tray\.requestQuit\(\)/, '两进程模式必须走宿主停机，而不是本地 app.quit()');
   });
 });

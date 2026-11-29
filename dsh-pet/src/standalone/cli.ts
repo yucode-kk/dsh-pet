@@ -80,6 +80,7 @@ async function run(logger: StandaloneLogger, options: { port: number }): Promise
       token: security.token,
       settingsUrl: security.authenticatedUrl(`http://127.0.0.1:${server.port}`),
       pluginRoot: packageRoot,
+      version: packageVersion(packageRoot),
     });
   } catch (error) {
     await context.dispose();

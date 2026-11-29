@@ -33,6 +33,8 @@ function publicRead(req: IncomingMessage): boolean {
   if (req.method !== 'GET' && req.method !== 'HEAD') return false;
   if (['/standalone-ai/settings', '/shutdown'].includes(path)) return false;
   if (/^\/dsh-pet-\d+\/(?:whisper|chat)(?:\/|$)/.test(path)) return false;
+  // Hermes Interaction：题面 / 选项 / 请求身份一律只在带令牌的请求里出现
+  if (/^\/dsh-pet-\d+\/hermes(?:\/|$)/.test(path)) return false;
   return (
     [
       '/',

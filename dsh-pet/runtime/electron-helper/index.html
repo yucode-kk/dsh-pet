@@ -320,6 +320,167 @@
       .pet-error.visible {
         display: block;
       }
+      .dsh-pet-hermes-inbox {
+        position: fixed;
+        z-index: 80;
+        overflow: auto;
+        pointer-events: auto;
+        padding: 12px;
+        border: 1px solid #e0e4ea;
+        border-radius: 14px;
+        background: #fafbfc;
+        color: #243047;
+        box-shadow: 0 4px 18px rgba(22, 31, 50, 0.18);
+        font:
+          13px/1.5 'Microsoft YaHei UI',
+          'Segoe UI',
+          sans-serif;
+      }
+      .dsh-pet-hermes-inbox header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+      }
+      .dsh-pet-hermes-inbox h3 {
+        font-size: 12px;
+        color: #566680;
+        margin: 10px 0 4px;
+      }
+      .dsh-pet-hermes-inbox p {
+        margin: 6px 0;
+        overflow-wrap: anywhere;
+      }
+      .dsh-pet-hermes-inbox button {
+        font: inherit;
+        color: inherit;
+        background: #fff;
+        border: 1px solid #d7dfe9;
+        border-radius: 8px;
+        padding: 6px 10px;
+        cursor: pointer;
+      }
+      .dsh-pet-hermes-inbox > div > button {
+        display: block;
+        width: 100%;
+        text-align: left;
+        margin: 4px 0;
+        overflow-wrap: anywhere;
+      }
+      .dsh-pet-hermes-inbox button:disabled {
+        opacity: 0.5;
+        cursor: default;
+      }
+      .dsh-pet-hermes-inbox .dsh-pet-hermes-summary {
+        font-size: 11.5px;
+        color: #6a7b93;
+      }
+      .dsh-pet-hermes-inbox .dsh-pet-hermes-meta {
+        background: #fff;
+        border: 1px solid #e3e9f1;
+        border-radius: 8px;
+        padding: 6px 8px;
+        margin: 4px 0 6px;
+        color: #1f2b3d;
+      }
+      .dsh-pet-hermes-inbox .dsh-pet-hermes-option,
+      .dsh-pet-hermes-inbox .dsh-pet-hermes-request {
+        display: block;
+        width: 100%;
+        text-align: left;
+        margin: 4px 0;
+        overflow-wrap: anywhere;
+      }
+      .dsh-pet-hermes-inbox .dsh-pet-hermes-option:hover:enabled,
+      .dsh-pet-hermes-inbox .dsh-pet-hermes-request:hover:enabled {
+        border-color: #9fb6d6;
+        background: #f2f7fd;
+      }
+      .dsh-pet-hermes-inbox .dsh-pet-hermes-text {
+        display: flex;
+        gap: 6px;
+        margin: 4px 0;
+      }
+      .dsh-pet-hermes-inbox .dsh-pet-hermes-text-input {
+        flex: 1;
+        min-width: 0;
+        border: 1px solid #d5deea;
+        border-radius: 8px;
+        padding: 6px 8px;
+        font-size: 12px;
+        color: #1f2b3d;
+        background: #fff;
+      }
+      .dsh-pet-hermes-inbox .dsh-pet-hermes-text-input:focus {
+        outline: none;
+        border-color: #9fb6d6;
+      }
+      .dsh-pet-hermes-inbox .dsh-pet-hermes-text button {
+        flex: none;
+        padding: 6px 12px;
+        border: 1px solid #d5deea;
+        border-radius: 8px;
+        background: #f7fafd;
+        color: #1f2b3d;
+        cursor: pointer;
+      }
+      .dsh-pet-hermes-inbox .dsh-pet-hermes-session {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        padding: 4px 2px;
+        border-bottom: 1px dashed #e6ebf2;
+      }
+      .dsh-pet-hermes-inbox .dsh-pet-hermes-session:last-child {
+        border-bottom: 0;
+      }
+      .dsh-pet-hermes-inbox .dsh-pet-hermes-session-name {
+        flex: 1;
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .dsh-pet-hermes-inbox .dsh-pet-hermes-session-status {
+        flex: none;
+        font-size: 11px;
+        color: #6a7b93;
+      }
+      .dsh-pet-hermes-inbox .dsh-pet-hermes-dot {
+        flex: none;
+        width: 7px;
+        height: 7px;
+        border-radius: 50%;
+        background: #b9c4d2;
+      }
+      .dsh-pet-hermes-inbox .dsh-pet-hermes-dot.is-waiting {
+        background: #e08b2d;
+      }
+      .dsh-pet-hermes-inbox .dsh-pet-hermes-dot.is-working {
+        background: #3d8bfd;
+      }
+      .dsh-pet-hermes-inbox .dsh-pet-hermes-dot.is-success {
+        background: #3fae6a;
+      }
+      .dsh-pet-hermes-inbox .dsh-pet-hermes-dot.is-error {
+        background: #d94b4b;
+      }
+      .dsh-pet-hermes-inbox .dsh-pet-hermes-pin {
+        flex: none;
+        padding: 0 6px;
+        border-radius: 6px;
+        background: transparent;
+        border-color: transparent;
+      }
+      .dsh-pet-hermes-inbox .dsh-pet-hermes-pin[aria-pressed='true'] {
+        background: #fff5d6;
+        border-color: #ecd28a;
+      }
+      .dsh-pet-hermes-inbox .dsh-pet-hermes-stage {
+        font-size: 11.5px;
+        color: #4a5b74;
+        min-height: 16px;
+      }
       @media (prefers-reduced-motion: reduce) {
         video.pet-video {
           transition: none;
@@ -353,6 +514,7 @@
     <script src="./sprite/input.js"></script>
     <script src="./sprite/bubble.js"></script>
     <script src="./sprite/menu.js"></script>
+    <script src="./sprite/hermes-inbox.js"></script>
     <script src="./baifan.js"></script>
     <script src="./events.js"></script>
     <script src="./renderer.js"></script>

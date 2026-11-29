@@ -5,6 +5,8 @@
  */
 import { createHostSetup } from './plugin/setup.ts';
 import { readAllConfig } from './config.ts';
+import { HermesActionMailbox } from './hermes-actions.ts';
+import { HermesInteractionStore } from './hermes-interaction.ts';
 import { createHttpRoute, registerHttpRoute } from './plugin/http-route.ts';
 import { registerLifecycle } from './plugin/lifecycle.ts';
 import { registerChatCommand } from './plugin/command-chat.ts';
@@ -95,8 +97,18 @@ export function apply(ctx: any): void {
   });
   const { startHelper, stopHelper, markDisposed } = desktopHelper;
 
+  // Hermes Interaction 快照：题面不进公开 /state，公开的只有可用性信号叶子。
+  const hermesInteraction = new HermesInteractionStore({
+    onChange: (available, revision) => state.writeSection('hermesInteraction', { available, revision }),
+  });
+
+  // 结构化操作邮箱：宿主只负责收下与幂等，结算仍在 Python 桥那侧。
+  const hermesActions = new HermesActionMailbox({ store: hermesInteraction });
+
   const deps: PetRouteDeps = {
     ...setup,
+    hermesInteraction,
+    hermesActions,
     ...petLookup,
     ...workStatusBridge,
     ...chatMemory,

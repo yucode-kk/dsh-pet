@@ -20,6 +20,8 @@ interface RuntimeDetails {
   settingsUrl: string;
   /** 插件包根目录。 */
   pluginRoot: string;
+  /** 实际运行的 dsh-pet 版本（来自包根 package.json）。 */
+  version: string;
 }
 
 /**

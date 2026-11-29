@@ -418,7 +418,15 @@ function applySleepLeaf(petId, leaf) {
  *  注册与覆盖时写一次，所有窗口共用同一份快照。 */
 function applyMenuLeaf(leaf) {
   const items = S.readMenuItems(leaf ? leaf.data : null, 'desktop');
-  for (const s of sprites) s.menuItems = items;
+  for (const s of sprites) s.setHermesMenuItems(items);
+}
+
+/** 交互中心信号叶子（{available, revision}）→ 通知各宠物去拉一次快照。
+ *  这里刻意不缓存题面：公开状态每小时被无数客户端轮询，题目只在带令牌的快照接口里。 */
+function applyHermesInteractionLeaf(leaf) {
+  for (const s of sprites) {
+    if (typeof s.onHermesInteractionSignal === 'function') s.onHermesInteractionSignal(leaf);
+  }
 }
 
 /** 跑一拍 /state。返回 true = 按长轮询命中（宿主支持长轮询，可以立刻再请求）。 */
@@ -428,7 +436,11 @@ async function pollStateOnce() {
       STATE_URL,
       stateLongPoll && stateSince !== undefined ? { since: stateSince, timeoutMs: STATE_WAIT_MS } : undefined,
     );
-    if (!s) return false;
+    if (!s) {
+      for (const sprite of sprites) sprite.setHermesStateAvailable(false);
+      return false;
+    }
+    for (const sprite of sprites) sprite.setHermesStateAvailable(true);
     // 响应带 counter = 宿主支持长轮询；不带 = 老宿主（不认识 since/timeout，会立刻返回全量），
     // 这时必须退回固定间隔轮询，否则这个循环就是忙等。
     stateLongPoll = typeof s.counter === 'number';
@@ -437,6 +449,8 @@ async function pollStateOnce() {
       stateBaseline = S.flattenCounters(s); // 首拉：只记基线，不渲染（避免启动/重载时重放旧气泡）
       // 第三方菜单项是状态而不是事件：首拉就要装上，否则 helper 重启后要等下次注册才出现
       applyMenuLeaf(s.sections ? s.sections.menu : null);
+      // 交互中心同理：叶子只是「去拉快照」的信号，面板没开时 onHermesInteractionSignal 自己会跳过
+      if (s.sections && s.sections.hermesInteraction) applyHermesInteractionLeaf(s.sections.hermesInteraction);
       // 睡觉同样是状态：helper 重启 / 重载配置后宿主仍记着它在睡，这里必须补一次；
       // 否则渲染端显示醒着，而宿主因「已在睡」不回写叶子，只能等宿主重启才恢复。
       for (const [petId, entry] of Object.entries((s && s.pets) || {})) {
@@ -449,6 +463,7 @@ async function pollStateOnce() {
       if (change.path === 'sections.balance') applyBalanceLeaf(change.leaf);
       else if (change.path === 'sections.workStatus') applyWorkStatusLeaf(change.leaf);
       else if (change.path === 'sections.menu') applyMenuLeaf(change.leaf);
+      else if (change.path === 'sections.hermesInteraction') applyHermesInteractionLeaf(change.leaf);
       else if (change.path.startsWith('pets.') && change.path.endsWith('.say')) {
         // 宠物 id 允许含点号：按前缀/后缀切片，绝不 split('.')
         applySayLeaf(change.path.slice('pets.'.length, -'.say'.length), change.leaf);
@@ -471,6 +486,7 @@ async function pollStateOnce() {
     }
     return true;
   } catch {
+    for (const sprite of sprites) sprite.setHermesStateAvailable(false);
     /* 轻量轮询失败静默：下一拍再试 */
     return false;
   }

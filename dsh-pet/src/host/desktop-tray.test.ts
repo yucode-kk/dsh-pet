@@ -14,6 +14,7 @@ interface TrayModule {
     start(): Promise<void>;
     refresh(): Promise<void>;
     exists(): boolean;
+    requestQuit(): void;
     destroy(): void;
   };
 }
@@ -167,6 +168,32 @@ describe('createTray —— 退出项的分支', () => {
     await tray.start();
     assert.equal(
       lastMenu(menus).some((item) => item.label === '退出'),
+      false,
+    );
+  });
+});
+
+describe('createTray —— requestQuit（关掉最后一个窗口也走这条）', () => {
+  test('bridge：不建托盘也能请求宿主停机', async () => {
+    const { tray, quits, requests } = harness({
+      isBridge: true,
+      canQuit: true,
+      pets: [{ label: 'a', id: 'a', display: 'both' }],
+    });
+    tray.requestQuit();
+    assert.deepEqual(quits, [], 'bridge 下不得自己退');
+    assert.ok(requests.includes('POST /dsh-pet-7340/quit'), '必须把退出请求交给宿主');
+  });
+
+  test('应用模式：自己 app.quit()，不发请求', async () => {
+    const { tray, quits, requests } = harness({
+      appMode: true,
+      pets: [{ label: 'a', id: 'a', display: 'both' }],
+    });
+    tray.requestQuit();
+    assert.deepEqual(quits, ['app.quit']);
+    assert.equal(
+      requests.some((request) => request.endsWith('/quit')),
       false,
     );
   });

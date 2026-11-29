@@ -40,6 +40,10 @@ Object.assign(PetSprite.prototype, {
     // 返回 null，整项不出现。数据来自拍平层吹入的条目级字段（this.pet.memes / chatImageEnabled /
     // chatImageLimit），与网页端同一个 flattenConfigPets；缩略图走 BASE 的 /pic/memes 绝对地址
     // （桌面窗口是 file://，相对路径取不到图）。
+    const hermes = this.hermesMenuGroups();
+    if (hermes.active.length || hermes.inbox.length || this.hermesInboxPanel) {
+      tools.push({ label: 'Hermes 提问中心', action: 'hermes-inbox' });
+    }
     const memeBranch = S.buildMemeBranch(this.pet, (name) => S.memeThumbUrl(BASE, this.pet.assetRoot, name));
     if (memeBranch) tools.push(memeBranch);
     // 睡觉/起来：睡着时这一项是「起来」（点它等于叫醒），醒着时是「睡觉」。两种文案共用一个位置，
@@ -103,6 +107,10 @@ Object.assign(PetSprite.prototype, {
       const pool = Array.isArray(this.pet.sleepRefuseTexts) ? this.pet.sleepRefuseTexts : [];
       const text = pool[Math.floor(Math.random() * pool.length)];
       if (text !== undefined) this.showWhisper(text, undefined, undefined, SLEEP_REFUSE_BUBBLE_MS, false);
+      return;
+    }
+    if (leaf.action === 'hermes-inbox') {
+      this.toggleHermesInbox();
       return;
     }
     if (leaf.action === 'third-party') {
@@ -280,6 +288,7 @@ Object.assign(PetSprite.prototype, {
   },
 
   showChatFromMenu(image, encoded) {
+    this.closeHermesInbox();
     if (this.chatMount) {
       this.chatMount.close();
       this.chatMount = null;
@@ -334,6 +343,7 @@ Object.assign(PetSprite.prototype, {
   // 待办面板开关：面板占气泡槽（优先级最高），期间整窗保持可交互，关闭后交还命中区穿透。
   // 与浏览器半侧共用 shared/todo/panel，只有接口基址不同（桌面是 file:// 页面，必须绝对地址）。
   toggleTodo() {
+    this.closeHermesInbox();
     if (this.todoPanel) {
       this.closeTodo();
       return;

@@ -63,6 +63,18 @@ Object.assign(PetSprite.prototype, {
   initPanels() {
     // 第三方菜单项（/state 的 sections.menu 快照）：只在右键那一刻拼进菜单，不参与渲染。
     this.menuItems = [];
+    this.hermesInboxPanel = null;
+    this.hermesMenuRevision = 0;
+    this.hermesPendingRevision = null;
+    this.hermesInboxStatus = '';
+    this.hermesStateAvailable = false;
+    // 结构化交互中心：快照缓存 + 请求态。空快照 = 走菜单通道（老宿主 / 无令牌）。
+    this.hermesSnapshot = null;
+    this.hermesSnapshotError = '';
+    this.hermesSnapshotLoading = null;
+    this.hermesPending = null;
+    this.hermesStage = '';
+    this.hermesActionSeq = 0;
     // 右键菜单（统一自绘组件，两端共用同一份：树+渲染均来自 shared-core）
     this.menuOpen = false; // 菜单开启期间强制整窗可交互（悬停菜单不触发穿透翻转）
     this.menuClose = null; // 当前菜单的 close()（打开时挂载，关闭后置空）
@@ -242,7 +254,7 @@ Object.assign(PetSprite.prototype, {
         // 切走时松手收不到 keyup：不在这里收尾，录音会一直开到 24 秒上限
         this.hearHold.release();
         if (this.dragState.active) this.onPointerUp();
-        if (!this.chatOpen && !this.todoOpen) this.setInteractive(false);
+        if (!this.chatOpen && !this.todoOpen && !this.hermesInboxPanel) this.setInteractive(false);
       },
       { signal: ac.signal },
     );
@@ -252,7 +264,8 @@ Object.assign(PetSprite.prototype, {
         // 光标离开窗口：菜单若开着立刻收起（窗口内 DOM，离开即不可达），再恢复穿透。
         // 拖拽中与对话弹窗开着都不恢复：前者会绕过 busy 并丢失 pointerup，后者要留光标回来点输入框。
         this.closeMenu();
-        if (!this.chatOpen && !this.todoOpen && !this.dragState.active) this.setInteractive(false);
+        if (!this.chatOpen && !this.todoOpen && !this.hermesInboxPanel && !this.dragState.active)
+          this.setInteractive(false);
       },
       { signal: ac.signal },
     );

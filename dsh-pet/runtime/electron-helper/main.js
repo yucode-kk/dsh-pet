@@ -334,9 +334,11 @@ app.on('before-quit', () => {
 });
 
 app.on('window-all-closed', () => {
-  // 托盘常驻：桌面上没有宠物也要留着，否则「全关掉」就再也切不回来
-  if (tray.exists()) return;
   // 应用模式：窗口是被重建钩子关掉的，不是用户要退出——留着进程等下一次重建
   if (process.env.DSH_PET_IN_PROCESS === '1') return;
-  app.quit();
+  // 两进程模式：最后一个桌宠窗口被关掉 = 用户要「关掉桌宠」。
+  // 旧实现在这里有 `if (tray.exists()) return;`，于是关窗后进程活着、端口还占着、CDP 目标却空了
+  // ——一个没有界面的僵尸进程，supervisor 也看不到退出事件。现在走托盘同一条 requestQuit：
+  // BRIDGE 下交给宿主停机（stopping 语义，不会被无限重生），独立启动流自己 app.quit()。
+  tray.requestQuit();
 });

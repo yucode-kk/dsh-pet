@@ -9,6 +9,29 @@ import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
 
 import { buildMoreBranch, isSleepAllowedAction, readMenuItems } from './tree.ts';
+import * as menuTree from './tree.ts';
+
+describe('Hermes Interaction Center', () => {
+  test('按精确 owner 分组，保留原始标签与顺序，过滤无关菜单', () => {
+    const first = { owner: 'Hermes 提问·7', label: 'Vue' };
+    const second = { owner: 'Hermes 提问·7', label: 'React' };
+    const waiting = { owner: 'Hermes 待处理', label: '1. 部署环境' };
+    assert.deepEqual(
+      menuTree.groupHermesMenuItems([
+        first,
+        { owner: 'Hermes 提问·other', label: '无关' },
+        waiting,
+        second,
+        { owner: '其他插件', label: 'Vue' },
+      ]),
+      { active: [first, second], inbox: [waiting] },
+    );
+  });
+
+  test('没有 Hermes 请求时返回空列表', () => {
+    assert.deepEqual(menuTree.groupHermesMenuItems([]), { active: [], inbox: [] });
+  });
+});
 
 describe('isSleepAllowedAction —— 睡着时仍然放行的动作', () => {
   test('睡觉 / 起来 / 维护类 / 第三方菜单项放行', () => {

@@ -15,6 +15,7 @@ import { handleCharacterRoutes } from './character.ts';
 import { handleChatRoutes } from './chat.ts';
 import { handleConfigRoutes } from './config/index.ts';
 import { handleDesktopRoutes } from './desktop.ts';
+import { handleHermesInteractionRoutes } from './hermes-interaction.ts';
 import { handleInteractionRoutes } from './interaction.ts';
 import { handleMenuRoutes } from './menu.ts';
 import { handleMotionRoutes } from './motion.ts';
@@ -31,6 +32,7 @@ const HANDLERS: readonly RouteHandler[] = [
   handleConfigRoutes,
   handleDesktopRoutes,
   handleMenuRoutes,
+  handleHermesInteractionRoutes,
   handleStateRoutes,
   handleSessionRoutes,
   handleBalanceRoutes,

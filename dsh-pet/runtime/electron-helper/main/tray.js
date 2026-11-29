@@ -84,6 +84,25 @@ function createTray({
   }
 
   /**
+   * 请求「正常退出」：BRIDGE 下交给宿主收尾（停本进程 → 关服务 → 宿主退出），
+   * 独立启动流自己退。
+   *
+   * 为什么 BRIDGE 下不能自己退：supervisor 把 helper 退出当成崩溃，按指数退避重生，
+   * 用户点了只是闪一下。走宿主停机才有 `stopping` 语义，不会被无限重启。
+   * 这条也是「关掉最后一个桌宠窗口」的收尾路径（见 main.js 的 window-all-closed）。
+   */
+  function requestQuit() {
+    if (!isBridge || appMode) {
+      app.quit();
+      return;
+    }
+    // 交给宿主停机：它会先停本进程再退，所以这条请求不用等结果
+    hostRequest('POST', petRoute + '/quit').catch((e) => {
+      console.error('[dsh-pet-desktop-helper] quit request failed:', String(e && e.message ? e.message : e));
+    });
+  }
+
+  /**
    * 按当前配置拼托盘菜单；返回 null 表示此时不该有托盘（开关关掉 / 配置里没有宠物）。
    *
    * 独立成函数是为了应用模式的重建：那边改 display 只重建窗口、不重启进程，
@@ -107,16 +126,6 @@ function createTray({
       .filter((pet) => pet.id);
     if (!pets.length) return null; // 配置里没有任何宠物：没有可切换的对象，不建托盘
     const canQuit = await canQuitSelf();
-    const quitApp = () => {
-      if (!isBridge || appMode) {
-        app.quit();
-        return;
-      }
-      // 交给宿主停机：它会先停本进程再退，所以这条请求不用等结果
-      hostRequest('POST', petRoute + '/quit').catch((e) => {
-        console.error('[dsh-pet-desktop-helper] tray quit failed:', String(e && e.message ? e.message : e));
-      });
-    };
     return Menu.buildFromTemplate([
       ...pets.map((pet) => ({
         label: pet.name || pet.id,
@@ -124,7 +133,7 @@ function createTray({
         checked: isDesktopDisplay(pet.display),
         click: () => traySetPetDisplay(pet.id, toggleDisplay(pet.display)),
       })),
-      ...(canQuit ? [{ type: 'separator' }, { label: '退出', click: quitApp }] : []),
+      ...(canQuit ? [{ type: 'separator' }, { label: '退出', click: requestQuit }] : []),
     ]);
   }
 
@@ -165,6 +174,7 @@ function createTray({
     start: startTray,
     refresh: refreshTray,
     exists: () => tray !== null,
+    requestQuit,
     destroy() {
       if (!tray) return;
       try {
