@@ -102,7 +102,7 @@ def test_register_wires_hooks_and_unload(gateway_env, monkeypatch):
     ]
     assert all(callable(handler) for _, handler in ctx.hooks)
     assert len(ctx.cli_commands) == 1
-    assert len(ctx.unload_callbacks) == 2
+    assert len(ctx.unload_callbacks) == 3  # 桌宠 / 人机输入 / 快照发布
     # 卸载回调可以安全调用（没拉起过进程就什么都不做）
     for callback in ctx.unload_callbacks:
         callback()
@@ -158,7 +158,7 @@ def test_register_starts_autostart_thread_on_gateway(gateway_env, monkeypatch):
     started = []
     monkeypatch.setattr(plugin, "_is_gateway_run", lambda argv=None: True)
     monkeypatch.setattr(plugin, "_is_doctor", lambda: False)
-    monkeypatch.setattr(plugin, "_autostart", lambda sidecar: started.append(sidecar))
+    monkeypatch.setattr(plugin, "_autostart", lambda sidecar, interaction=None: started.append(sidecar))
     monkeypatch.setattr(plugin.threading, "Thread", ImmediateThread)
 
     plugin.register(FakeCtx({"autostart": True}))

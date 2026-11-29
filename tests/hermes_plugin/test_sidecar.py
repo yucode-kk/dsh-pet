@@ -192,6 +192,19 @@ def test_port_accepts_valid_values(sidecar_env, fake_ctx):
     assert sidecar_env.port == S.DEFAULT_PORT
 
 
+def test_port_env_override_wins_over_setting(sidecar_env, fake_ctx, monkeypatch):
+    """QA 隔离环境靠 DSH_PET_PORT 钉死端口，免得默认端口被占后顺延到别人的端口段。"""
+    fake_ctx.settings["port"] = 4096
+    monkeypatch.setenv("DSH_PET_PORT", "3092")
+    assert sidecar_env.port == 3092
+
+
+def test_port_env_override_ignores_junk(sidecar_env, fake_ctx, monkeypatch):
+    monkeypatch.setenv("DSH_PET_PORT", "not-a-port")
+    fake_ctx.settings["port"] = 4096
+    assert sidecar_env.port == 4096
+
+
 def test_autostart_can_be_disabled(sidecar_env, fake_ctx):
     fake_ctx.settings["autostart"] = False
     assert sidecar_env.autostart is False

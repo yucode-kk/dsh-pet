@@ -16,7 +16,7 @@ Hermes 每挡住一次等人输入，桌宠这边应该「看得见」，能就�
 
 已知边界（都是如实的能力边界，不是待办）：
 
-* 开放式问题（没有 choices）只能在原生界面答：桌宠这条通道只有「点选项」一种输入。
+* 开放式问题（没有 choices）现在可在桌宠输入框作答，文本经 ``answer_text`` 动作回传。
 * 菜单 label 上限 32 字符（``/menu/item`` 的 LABEL_MAX），长选项靠本模块的映射表还原。
 * multi_select 问题只能单选作答（回来的是一元素列表）。
 * 消息平台（Telegram/QQ）的 clarify 走 ``tools/clarify_gateway`` 的文本通道，不在这条桥上：
@@ -28,6 +28,7 @@ from __future__ import annotations
 import logging
 import os
 import queue
+import secrets
 import threading
 import time
 import urllib.parse
@@ -35,6 +36,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
 from . import api
+from .foreground import choose_active
 
 _log = logging.getLogger("dsh_pet_hermes")
 
@@ -43,6 +45,19 @@ MENU_OWNER = "Hermes 提问"
 
 #: 待处理清单的菜单 owner（手动切会话用）。
 INBOX_OWNER = "Hermes 待处理"
+
+#: 桥实例的进程级代次前缀长度（ASCII hex）。Gateway 重启 = 新 epoch，
+#: 重启前那些菜单 owner 在新进程里一律对不上号。
+EPOCH_HEX = 12
+
+#: 退役 owner 的墓碑上限与存活时长：只用来在日志里认出「这一代已经作废」。
+RETIRED_MAX = 256
+RETIRED_TTL = 600.0
+
+
+def _new_epoch() -> str:
+    """进程启动时掷一次：8–16 位 ASCII hex，够短（owner 有长度上限）也够不撞。"""
+    return "".join(secrets.choice("0123456789abcdef") for _ in range(EPOCH_HEX))
 
 #: 菜单项上限，与 dsh-pet 的 ``host/menu.ts`` 的 LABEL_MAX 一致（超了整批注册都会被拒）。
 LABEL_MAX = 32
@@ -247,6 +262,10 @@ class _Item:
     generation: int = 0
     #: 这条请求的菜单 owner（每代一个，点错了也认得出来是谁的）。
     owner: str = ""
+    #: 真正注册到宿主上的那个 owner（注销时按它删，别按「当前」的）。
+    menu_owner_used: str = ""
+    #: 当前挂在菜单上的是哪一题：``(qid, (label, ...))``。变了就得换一代 owner。
+    shown_key: Optional[tuple[str, tuple[str, ...]]] = None
     active: bool = False
 
 
@@ -264,10 +283,18 @@ class HumanInputBridge:
         #: 当前挂着菜单/气泡的那条请求（台面上只有一条，规则 A/B）
         self._active: Optional[str] = None
         self._generation = 0
+        #: 本桥实例的代次前缀（进程级）。Gateway 重启即换，旧 owner 自动失效。
+        self._epoch = _new_epoch()
+        #: 已作废的 owner（只用于日志/取证，判废靠 owner 字符串本身）
+        self._retired: dict[str, float] = {}
         #: 「Hermes 待处理」菜单：label → request_id（手动切会话用，规则 C）
         self._inbox: dict[str, str] = {}
+        #: 清单版本：label→request 映射一变就 +1，用来丢弃「重排前渲染」的点击
+        self._inbox_rev = 0
         #: session_key → 会话状态（3.1 的 SessionState）
         self._sessions: dict[str, dict[str, Any]] = {}
+        #: 用户固定（图钉）的会话键：profile|session
+        self._pinned: set[str] = set()
         self._menu_owner: Optional[tuple[str, str]] = None
         self._thread: Optional[threading.Thread] = None
         self._stop = threading.Event()
@@ -426,24 +453,77 @@ class HumanInputBridge:
         return out
 
     def _pump(self, runtime: Any) -> None:
-        """台面上永远只有一条：没有在显示的，就按 FIFO 拿最早那条（规则 B）。"""
+        """台面上永远只有一条：交给 foreground.choose_active 决定选谁（规则 B）。"""
         with self._lock:
             if self._active and self._active in self._items:
-                return
-            pending = sorted((entry for entry in self._items.values() if entry.kind == "clarify"),
-                             key=lambda entry: entry.created)
-        if pending:
-            self._activate(runtime, pending[0])
+                return   # 已经在显示的请求不换：后台冒出来的不许顶掉它
+            requests = [{
+                "request_id": entry.request_id,
+                "profile_id": entry.profile_id,
+                "session_id": entry.session_id,
+                "session_key": entry.session_key,
+                "kind": entry.kind,
+                "status": "submitting" if entry.self_answered else "waiting",
+                "created": entry.created,
+            } for entry in self._items.values()]
+            sessions = {key: dict(value) for key, value in self._sessions.items()}
+            pinned = set(self._pinned)
+        chosen = choose_active(requests, sessions=sessions, pinned=pinned, current=self._active)
+        item = self._items.get(chosen) if chosen else None
+        if item is not None:
+            self._activate(runtime, item)
+
+    # ── 固定 / 取消固定（Task 5：面板上那颗图钉）─────────────────────
+    def set_pinned(self, session_key: str, pinned: bool = True) -> bool:
+        """固定某个会话：调度时它在时间打平的情况下优先。返回是否有变化。"""
+        key = str(session_key or "").strip()
+        if not key:
+            return False
+        with self._lock:
+            if pinned:
+                if key in self._pinned:
+                    return False
+                self._pinned.add(key)
+            else:
+                if key not in self._pinned:
+                    return False
+                self._pinned.discard(key)
+            return True
+
+    @property
+    def pinned(self) -> tuple[str, ...]:
+        with self._lock:
+            return tuple(sorted(self._pinned))
 
     def _activate(self, runtime: Any, item: _Item) -> None:
         """把一条请求摆上前台：新代次 = 新 owner，旧菜单的迟到点击就此失效。"""
         with self._lock:
-            self._generation += 1
-            item.generation = self._generation
-            item.owner = f"{MENU_OWNER}·{item.generation}"
+            self._bump_locked(item)
             item.active = True
             self._active = item.request_id
         self._refresh(runtime)
+
+    def _bump_locked(self, item: _Item) -> str:
+        """给这条请求换一代 owner（调用方必须持有 ``self._lock``）。
+
+        owner 形如 ``Hermes 提问·<epoch>.<generation>``：epoch 管「跨进程」，
+        generation 管「跨题 / 跨次上前台」。同一个 clarify 里的每一题各占一代，
+        所以「上一题那一次点击」的 owner 在下一题上不再成立。
+        """
+        if item.owner:
+            self._retired[item.owner] = time.monotonic()
+            if len(self._retired) > RETIRED_MAX:
+                now = time.monotonic()
+                for owner, seen in list(self._retired.items()):
+                    if now - seen > RETIRED_TTL:
+                        self._retired.pop(owner, None)
+                extra = len(self._retired) - RETIRED_MAX
+                for owner in list(self._retired)[: max(0, extra)]:
+                    self._retired.pop(owner, None)
+        self._generation += 1
+        item.generation = self._generation
+        item.owner = f"{MENU_OWNER}·{self._epoch}.{item.generation}"
+        return item.owner
 
     def _refresh(self, runtime: Any) -> None:
         """重画前台：当前题面 + 选项菜单 + 待处理清单。"""
@@ -463,11 +543,13 @@ class HumanInputBridge:
             previous = self._items.get(self._active) if self._active else None
             if previous is item:
                 return
-            self._generation += 1
-            item.generation = self._generation
-            item.owner = f"{MENU_OWNER}·{item.generation}"
+            self._bump_locked(item)
             item.active = True
             self._active = request_id
+            # 用户主动切过来 = 这个会话「最近主动交互」过，调度打平时它优先
+            state = self._sessions.get(f"{item.profile_id}|{item.session_key or item.session_id}")
+            if state is not None:
+                state["last_user_activity"] = time.time()
         if previous is not None:
             self._drop_menu(runtime, previous)
             previous.menu = {}
@@ -490,6 +572,8 @@ class HumanInputBridge:
             labels.append(label)
             mapping[label] = entry.request_id
         with self._lock:
+            if mapping != self._inbox:
+                self._inbox_rev += 1  # 映射变了：重排前渲染的点击从此不认
             self._inbox = mapping
         self._request(runtime, "POST", "/menu/item", token=runtime.token,
                       payload={"owner": INBOX_OWNER, "labels": labels, "target": "both"}, timeout=1.5)
@@ -497,6 +581,8 @@ class HumanInputBridge:
     def _drop_inbox(self, runtime: Any) -> None:
         with self._lock:
             had, self._inbox = bool(self._inbox), {}
+            if had:
+                self._inbox_rev += 1
         if not had:
             return
         path = "/menu/item?" + urllib.parse.urlencode({"owner": INBOX_OWNER})
@@ -518,23 +604,34 @@ class HumanInputBridge:
             time.sleep(LOCATE_STEP)
 
     def _show_next(self, runtime: Any, item: _Item) -> None:
-        """把下一道还没答的题摆上台面（题面进气泡，选项进右键菜单）。"""
+        """把下一道还没答的题摆上台面（题面进气泡，选项进右键菜单）。
+
+        换题 = 换 owner：上一题那份菜单先注销，再按新代次注册下一题。这样「上一题
+        的同名选项点击」在下一题上是过期 owner，``_answer`` 一律判废。
+        """
         question = next((q for q in item.questions if str(q.get("qid") or "") not in item.locked), None)
         if question is None:
             self._drop_menu(runtime, item)
             item.menu = {}
+            item.shown_key = None
             return
         qid = str(question.get("qid") or "")
         index = [str(q.get("qid") or "") for q in item.questions].index(qid) + 1
         total = len(item.questions)
         text = _clip(str(question.get("question") or ""))
         choices = [str(choice) for choice in (question.get("choices") or []) if str(choice or "").strip()]
+        labels = _menu_labels(choices) if choices else []
+        key = (qid, tuple(label for label, _ in labels))
+        if item.shown_key != key:  # 题变了 / 选项映射变了：换一代 owner
+            self._drop_menu(runtime, item)
+            item.menu = {}
+            with self._lock:
+                self._bump_locked(item)
+            item.shown_key = key
         if not choices:
             item.menu = {}
-            self._drop_menu(runtime, item)
-            self._say(runtime, item, _ask_text(text, index, total) + "（开放式，去 Hermes 界面答）")
+            self._say(runtime, item, _ask_text(text, index, total) + "（开放式，直接在桌宠输入）")
             return
-        labels = _menu_labels(choices)
         ok = self._register_menu(runtime, item, [label for label, _ in labels])
         if not ok:
             item.menu = {}
@@ -564,8 +661,13 @@ class HumanInputBridge:
             for label in self._poll(runtime, owner, MENU_WAIT_MS):
                 self._answer(runtime, item, label, owner)
         if inbox and not self._stop.is_set():
+            with self._lock:
+                rev = self._inbox_rev
             for label in self._poll(runtime, INBOX_OWNER, 0):
-                request_id = self._inbox.get(label)
+                with self._lock:
+                    if self._inbox_rev != rev:
+                        break  # 点击在路上时清单被重排：这一批 label 已不认账
+                    request_id = self._inbox.get(label)
                 if request_id:
                     self._focus(runtime, request_id)
 
@@ -601,6 +703,34 @@ class HumanInputBridge:
         qid, full = item.menu.get(label, ("", ""))
         if not qid:
             return  # 上一拍的过期点击
+        self._settle_answer(runtime, item, qid, full)
+
+    def answer_free_text(self, runtime: Any, item: _Item, question_id: str, text: str) -> bool:
+        """桌宠输入框交上来的自由文本：锁进对应题目，等价于原生界面敲字。
+
+        只接受开放式问题（该题没有 choices 且还没被答过）；返回是否真的结算出去。
+        调用方（结构化动作消费者）据返回值决定回执是 ``submitted`` 还是 ``rejected``。
+        """
+        if item.request_id != self._active:
+            return False  # 只有前台请求能作答（规则 A / C）
+        question = next((q for q in item.questions if str(q.get("qid") or "") == question_id), None)
+        if question is None:
+            return False
+        choices = [str(c) for c in (question.get("choices") or []) if str(c or "").strip()]
+        if choices:
+            return False  # 有选项的题走菜单，不接受自由文本
+        if question_id in item.locked:
+            return False
+        value = str(text or "").strip()
+        if not value:
+            return False
+        self._settle_answer(runtime, item, question_id, value)
+        return question_id in item.locked
+
+    def _settle_answer(self, runtime: Any, item: _Item, qid: str, full: str) -> None:
+        """把一题的答案（选项原文或自由文本）交给网关并推进前台。"""
+        if qid in item.locked:
+            return  # 这一题已经答过：重复点击 / 迟到点击不再重复结算
         located = Located(item.srq, item.session_id, tuple(item.questions), item.batch)
         remaining: Optional[list[str]]
         if item.batch:
@@ -620,7 +750,7 @@ class HumanInputBridge:
         item.self_answered = True
         item.menu = {}
         self._drop_menu(runtime, item)
-        self._say(runtime, item, f"✅ 已选：{_clip(full, 24)}", duration=DONE_MS)
+        self._say(runtime, item, f"✅ 已答：{_clip(full, 24)}", duration=DONE_MS)
         item.outcome = "submitted"
         self._forget(item)
         with self._lock:
@@ -650,6 +780,9 @@ class HumanInputBridge:
             if runtime is not None:
                 self._pump(runtime)  # 规则 B：下一条最早的顶上
                 self._register_inbox(runtime)
+        elif item.kind == "clarify" and runtime is not None:
+            # 后台那条被原生界面答掉了：清单要立刻少一行，否则桌宠还挂着已结的请求
+            self._register_inbox(runtime)
 
 
     def _forget(self, item: _Item) -> None:
@@ -721,25 +854,33 @@ class HumanInputBridge:
         self._request(runtime, "POST", path, token=runtime.token, timeout=1.5)
 
     def _register_menu(self, runtime: Any, item: _Item, labels: list[str]) -> bool:
-        """注册（整体覆盖）这一组选项；owner 全模块共用一个。"""
-        payload = {"owner": menu_owner(item), "labels": labels, "target": "both"}
+        """注册（整体覆盖）这一组选项；owner 是这一题的代次。"""
+        used = menu_owner(item)
+        payload = {"owner": used, "labels": labels, "target": "both"}
         status, data = self._request(runtime, "POST", "/menu/item", token=runtime.token,
                                      payload=payload, timeout=1.5)
         ok = status == 200 and isinstance(data, dict) and data.get("ok") is True
         if ok:
             with self._lock:
-                self._menu_owner = (item.request_id, menu_owner(item))
+                item.menu_owner_used = used
+                self._menu_owner = (item.request_id, used)
         else:
             _log.debug("dsh-pet 菜单注册失败：%s %s", status, data)
         return ok
 
     def _drop_menu(self, runtime: Any, item: _Item) -> None:
-        """注销自己注册的那组选项；owner 已被别的请求接管就不动它。"""
+        """注销自己注册的那组选项；owner 已被别的请求接管就不动它。
+
+        按 ``menu_owner_used``（真正注册出去的那个）删，别按「当前」的 owner：换题之后
+        当前 owner 已经是新的一代，拿它去 DELETE 会删空、把旧菜单留在桌面上。
+        """
+        used = item.menu_owner_used or menu_owner(item)
         with self._lock:
-            if self._menu_owner != (item.request_id, menu_owner(item)):
+            if self._menu_owner != (item.request_id, used):
                 return
             self._menu_owner = None
-        path = "/menu/item?" + urllib.parse.urlencode({"owner": menu_owner(item)})
+            item.menu_owner_used = ""
+        path = "/menu/item?" + urllib.parse.urlencode({"owner": used})
         self._request(runtime, "DELETE", path, token=runtime.token, timeout=1.5)
 
 

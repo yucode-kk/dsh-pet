@@ -256,9 +256,13 @@ def test_session_state_is_reused_and_dropped(pet, resolver, monkeypatch):
     open_one(bridge, resolver, "r1", "s1", "一", [question("q0", "一", ("A", "B"))], session_key="k")
     open_one(bridge, resolver, "r2", "s1", "二", [question("q0", "二", ("A", "B"))], session_key="k")
     assert len(bridge._sessions) == 1          # 同一个会话两条请求：一条会话状态
-    assert bridge._sessions["|k"]["pending"] == ["r1", "r2"]
+    # 会话状态的键带 profile 前缀（session_id 只在 profile 内唯一），
+    # 这里不硬编码前缀：它随运行环境（HERMES_HOME 末段）变化。
+    state = next(iter(bridge._sessions.values()))
+    assert state["session_key"] == "k"
+    assert state["pending"] == ["r1", "r2"]
 
     close(bridge, "r1")
-    assert bridge._sessions["|k"]["pending"] == ["r2"]
+    assert state["pending"] == ["r2"]
     close(bridge, "r2")
-    assert bridge._sessions["|k"]["status"] == "idle"
+    assert state["status"] == "idle"

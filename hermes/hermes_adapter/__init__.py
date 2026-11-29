@@ -15,6 +15,8 @@ from typing import Any
 
 from . import commands
 from .human_input import HumanInputBridge
+from .interaction_actions import ActionConsumer
+from .interaction_state import InteractionPublisher
 from .notifier import Notifier
 from .sidecar import PLUGIN_ID, Sidecar
 
@@ -51,6 +53,10 @@ def register(ctx: Any) -> None:
     sidecar = Sidecar(ctx)
     notifier = Notifier(sidecar)
     human_input = HumanInputBridge(sidecar)
+    # 结构化快照：把待回答的题面投影到宿主的私有通道（没桌宠就什么都不发）。
+    interaction = InteractionPublisher(human_input)
+    # 结构化操作：宿主只收下，真正的结算在这里（和右键菜单同一条 _answer 路径）。
+    interaction.attach_actions(ActionConsumer(human_input, interaction))
 
     commands.attach(ctx, sidecar)
 
@@ -68,19 +74,21 @@ def register(ctx: Any) -> None:
     if callable(unload):
         unload(sidecar.stop_if_owned)
         unload(human_input.stop)
+        unload(interaction.stop)
     atexit.register(sidecar.stop_if_owned)
     atexit.register(human_input.stop)
+    atexit.register(interaction.stop)
 
     if sidecar.autostart and _is_gateway_run() and not _is_doctor():
         threading.Thread(
             target=_autostart,
-            args=(sidecar,),
+            args=(sidecar, interaction),
             name="dsh-pet-autostart",
             daemon=True,
         ).start()
 
 
-def _autostart(sidecar: Sidecar) -> None:
+def _autostart(sidecar: Sidecar, interaction: InteractionPublisher | None = None) -> None:
     """延迟拉起；失败只记日志，不影响 Hermes 启动。"""
     import time
 
@@ -90,6 +98,12 @@ def _autostart(sidecar: Sidecar) -> None:
     except Exception as error:  # noqa: BLE001 - 启动失败不能拖垮网关
         _log.warning("dsh-pet 桌宠启动失败：%s", error)
         return
+    if interaction is not None:  # 老调用方（只有一个参数）照旧能跑
+        threading.Thread(
+            target=interaction.loop,
+            name="dsh-pet-interaction",
+            daemon=True,
+        ).start()
     _log.info(
         "dsh-pet 桌宠%s（pid %s，端口 %s，数据根 %s）",
         "已在运行，复用原有实例" if info.get("reused") else "已启动",

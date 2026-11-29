@@ -42,16 +42,18 @@ Configuration (`plugins.entries.dsh-pet.settings`): `autostart` (default `true`)
 
 ## Runtime fetching (disclosure)
 
-- Catalog installs fetch a pinned runtime on first start. It is **not**
-  `npm install dsh-pet@0.4.7`: the plugin ships a lockfile (`hermes/runtime-lock/`,
-  `lockfileVersion` 3) pinning `dsh-pet@0.4.7` plus all 98 transitive packages to exact
+- Catalog installs fetch a pinned runtime on first start. It is **not** a plain
+  `npm install dsh-pet`: the plugin ships a lockfile (`hermes/runtime-lock/`,
+  `lockfileVersion` 3) pinning `dsh-pet` at the version recorded in that lockfile plus all 98 transitive packages to exact
   versions with `sha512` integrities resolved from `registry.npmjs.org`, and installs it with
   `npm ci --omit=dev --ignore-scripts --no-audit --no-fund` into
   `<HERMES_HOME>/plugin-data/dsh-pet/runtime` (~80 MB, one time). Upstream's own manifest uses
   `^` ranges, so `npm install` would resolve a fresh dependency tree on every first start;
-  `npm ci` fails loudly if the lock and the manifest ever disagree. Both the version constant
-  (`RUNTIME_VERSION`) and the lockfile are hard-coded and are not a self-updater — updates
-  arrive through a catalog SHA bump in the Hermes repo plus `hermes plugins update`.
+  `npm ci` fails loudly if the lock and the manifest ever disagree. The lockfile is the single
+  source of truth: `RUNTIME_VERSION` is read from `runtime-lock/package.json` at import time, so
+  the first-start log can never claim a version other than the one `npm ci` actually installs.
+  Neither is a self-updater — updates arrive through a catalog SHA bump in the Hermes repo plus
+  `hermes plugins update`.
 - The Node/Electron child gets a **minimal environment**, never the inherited one: `PATH`,
   `PATHEXT`, `COMSPEC`, `SYSTEMROOT`/`WINDIR`/`SYSTEMDRIVE`, `TEMP`/`TMP`/`TMPDIR`,
   `USERPROFILE`/`HOMEDRIVE`/`HOMEPATH`/`HOME`, `APPDATA`/`LOCALAPPDATA`/`PROGRAMDATA`,

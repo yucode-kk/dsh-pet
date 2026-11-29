@@ -186,7 +186,7 @@ def test_open_question_only_notifies(pet, resolver, monkeypatch):
     ask(bridge, resolver, [question("q0", "你想叫什么名字？", choices=None)])
     assert pet.menus == {}
     assert "开放式" in pet.texts()[-1]
-    assert pet.texts()[-1].endswith("（开放式，去 Hermes 界面答）")
+    assert pet.texts()[-1].endswith("（开放式，直接在桌宠输入）")
 
 
 def test_unknown_request_table_still_shows_the_question(pet, resolver, monkeypatch):
@@ -219,7 +219,7 @@ def test_pet_click_answers_the_original_turn(pet, resolver, monkeypatch):
 
     assert resolver.locks == [("srq-r1", "q0", "3081")]
     assert pet.menus == {}                      # 菜单撤掉
-    assert pet.texts()[-1] == "✅ 已选：3081"   # 气泡留个回执
+    assert pet.texts()[-1] == "✅ 已答：3081"   # 气泡留个回执
     assert pet.of("/bubble/clear") == []        # 回执要看得见，别立刻抹掉
     assert bridge._items == {}
 

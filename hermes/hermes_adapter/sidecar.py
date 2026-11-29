@@ -38,16 +38,34 @@ START_TIMEOUT = 45.0
 #: 收尾等待进程退出的时长（正常是 POST /quit 后的优雅退出）。
 STOP_TIMEOUT = 15.0
 
-#: 市场安装只 clone 仓库、不跑安装脚本，插件目录里没有自带运行时；首次启动按这个固定版本补一份。
-#: 版本写死（不是自更新）：升级要新 PR，reviewer 才看得见 sha 与版本一起 bump。
+#: 市场安装只 clone 仓库、不跑安装脚本，插件目录里没有自带运行时；首次启动按锁文件钉住的版本补一份。
+#: 版本不是自更新：升级要新 PR，reviewer 才看得见 sha 与版本一起 bump。
 RUNTIME_PACKAGE = "dsh-pet"
-RUNTIME_VERSION = "0.4.7"
 #: npm install 的等待上限：80 MB 左右，慢网络下也够用。
 RUNTIME_NPM_TIMEOUT = 600.0
 #: 随插件发布的运行时锁文件（``hermes/runtime-lock/``）：dsh-pet@<固定版本> 及全部间接依赖的
 #: 精确版本 + tarball integrity。装运行时用 ``npm ci`` 读这份锁，而不是 ``npm install <包>``——
 #: 后者会照 dsh-pet 自己声明的 ``^`` 范围在每次首启重新解析依赖树，pin 住的只有顶层那一个包。
 RUNTIME_LOCK_DIR = Path(__file__).resolve().parent.parent / "runtime-lock"
+#: 锁文件读不出来时的兜底版本（仓库被裁剪/损坏才会走到这里）。
+FALLBACK_RUNTIME_VERSION = "0.4.7"
+
+
+def _pinned_runtime_version() -> str:
+    """从 ``runtime-lock/package.json`` 读 dsh-pet 钉死的版本。
+
+    版本只留一处：锁文件。代码里再写一遍常量迟早漂——锁文件升了、日志还报旧版本，
+    首启日志与实际装出来的东西对不上号。
+    """
+    try:
+        manifest = json.loads((RUNTIME_LOCK_DIR / "package.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return FALLBACK_RUNTIME_VERSION
+    pinned = (manifest.get("dependencies") or {}).get(RUNTIME_PACKAGE)
+    return pinned if isinstance(pinned, str) and pinned else FALLBACK_RUNTIME_VERSION
+
+
+RUNTIME_VERSION = _pinned_runtime_version()
 
 #: 传给 node / Electron / npm 的环境白名单：子进程只需要“能跑起来”的路径、临时目录和用户目录。
 #: Hermes 进程自己的整套环境一律不继承——那份环境里有各家 provider 的 key，而运行时是 npm 现取的代码。
@@ -277,11 +295,16 @@ class Sidecar:
 
     @property
     def port(self) -> int:
-        try:
-            value = int(self._setting("port", DEFAULT_PORT))
-        except (TypeError, ValueError):
-            value = DEFAULT_PORT
-        return value if 1 <= value <= 65535 else DEFAULT_PORT
+        # 环境变量优先：多实例并存时（QA 隔离环境与日常实例同机）必须能钉死端口，
+        # 否则默认端口被占会自动顺延到别人的端口段上，误绑别的实例。
+        for source in (os.environ.get("DSH_PET_PORT"), self._setting("port", DEFAULT_PORT)):
+            try:
+                value = int(str(source).strip())
+            except (TypeError, ValueError):
+                continue
+            if 1 <= value <= 65535:
+                return value
+        return DEFAULT_PORT
 
     def node_path(self) -> Optional[str]:
         """优先用设置里的路径，其次 PATH 里的 node。"""
