@@ -396,7 +396,34 @@ class Sidecar:
                 f"npm 装完仍然找不到 {self.script}；把插件数据目录 {self.runtime_dir} 删掉后重试，"
                 "或在插件设置 dsh_pet_path 里指定一份 dsh-pet 包目录。"
             )
+        self._apply_overlay()
         return self.package_dir
+
+    def _apply_overlay(self) -> None:
+        """把 ``hermes/overlay/`` 里的 fork 核心产物覆盖到刚装好的上游包上。
+
+        交互中心（``/hermes/*`` 路由、动作邮箱、桌面面板）是 fork 对 dsh-pet 核心的改动，
+        编译进 ``lib/standalone.js`` 与 ``runtime/electron-helper/`` 的几份产物里；市场安装
+        用 ``npm ci`` 装的是上游 npm 包，不含这些。overlay 随插件子目录一起分发，首启覆盖后
+        市场版和仓库根版功能一致。仓库根安装（自带 vendored）不经过 npm ci，自然也不会走到这里。
+        """
+        overlay = self.root / "overlay"
+        if not overlay.is_dir():
+            return
+        applied = 0
+        for source in overlay.rglob("*"):
+            if not source.is_file():
+                continue
+            relative = source.relative_to(overlay)
+            target = self.package_dir / relative
+            try:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(source, target)
+                applied += 1
+            except OSError:
+                _log.warning("dsh-pet overlay 覆盖失败：%s", source, exc_info=True)
+        if applied:
+            _log.info("dsh-pet overlay：覆盖 %d 个文件到 %s", applied, self.package_dir)
 
     # ── 运行时状态 ─────────────────────────────────────────────────────
     def read_runtime(self) -> Optional[Runtime]:

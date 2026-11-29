@@ -1,7 +1,7 @@
 name: dsh-pet
 label: dsh-pet 桌宠
 kind: standalone
-version: 0.3.2
+version: 0.3.3
 manifest_version: 2
 api_version: 1
 license: MIT
@@ -15,7 +15,10 @@ description: >
   lib/、桌面 helper 与素材，不重写桌宠核心），装完不依赖仓库路径，卸载时整目录一起走；
   从插件市场安装（只 clone 插件子目录）时，首次启动会用插件自带的锁文件
   （runtime-lock/package-lock.json，全树精确版本 + sha512 integrity）跑 `npm ci`
-  装一份锁文件钉住的 dsh-pet 运行时（版本见 runtime-lock/package.json）到插件数据目录（一次性下载约 80 MB，需要联网）。
+  装一份锁文件钉住的 dsh-pet 运行时（版本见 runtime-lock/package.json）到插件数据目录（一次性下载约 80 MB，需要联网），
+  再用插件自带的 overlay（hermes/overlay/，fork 构建的交互中心产物：lib/standalone.js 与
+  runtime/electron-helper/ 的几份文件）覆盖到这份上游包上——交互中心（/hermes/* 路由、桌面
+  提问面板、结构化作答）是 fork 对 dsh-pet 核心的改动，上游 npm 包里没有，靠 overlay 补齐。
   子进程只拿到白名单里的最小环境（PATH/TEMP/USERPROFILE 等 + DSH_HOME），不继承 Hermes 的
   provider key。固定版本不是自更新，升级随新 PR。Hermes 的回合与工具活动映射到桌宠的工作状态。
   数据根、配置、对话记忆全部落在 Hermes 插件数据目录，和 DSH 那边互不可见；唯一例外是

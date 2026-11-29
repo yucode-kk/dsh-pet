@@ -1065,6 +1065,67 @@ def test_ensure_runtime_installs_pinned_version(sidecar_env, tmp_path, monkeypat
     assert "env" in kwargs and kwargs["env"].get("PATH") == os.environ.get("PATH")
 
 
+def test_ensure_runtime_applies_overlay_after_npm_ci(sidecar_env, tmp_path, monkeypatch):
+    sc = _isolated(sidecar_env, tmp_path, monkeypatch)
+    monkeypatch.setattr(Sidecar, "npm_path", lambda self: "C:/node/npm.cmd")
+    applied = []
+
+    def fake_run(argv, **kwargs):
+        pkg = sc.runtime_dir / "node_modules" / "dsh-pet"
+        (pkg / "lib").mkdir(parents=True)
+        (pkg / "lib" / "standalone.js").write_text("// stub\n", encoding="utf-8")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(S.subprocess, "run", fake_run)
+    monkeypatch.setattr(Sidecar, "_apply_overlay", lambda self: applied.append(str(self.package_dir)))
+
+    sc.ensure_runtime()
+
+    assert applied == [str(sc.runtime_dir / "node_modules" / "dsh-pet")]
+
+
+def test_apply_overlay_copies_fork_artifacts(sidecar_env, tmp_path, monkeypatch):
+    monkeypatch.delenv("DSH_PET_HOME", raising=False)
+    # npm ci 装好的上游包（不含交互中心）。
+    pkg = tmp_path / "plugin-data" / "runtime" / "node_modules" / "dsh-pet"
+    (pkg / "lib").mkdir(parents=True)
+    (pkg / "lib" / "standalone.js").write_text("// upstream\n", encoding="utf-8")
+    (pkg / "runtime" / "electron-helper").mkdir(parents=True)
+    (pkg / "runtime" / "electron-helper" / "index.html").write_text("<html>upstream</html>\n", encoding="utf-8")
+
+    # fork 的 overlay：覆盖已有文件 + 落地新增文件。
+    root = tmp_path / "plugins" / "dsh-pet"
+    overlay = root / "overlay"
+    (overlay / "lib").mkdir(parents=True)
+    (overlay / "lib" / "standalone.js").write_text("// fork with hermes\n", encoding="utf-8")
+    (overlay / "runtime" / "electron-helper").mkdir(parents=True)
+    (overlay / "runtime" / "electron-helper" / "index.html").write_text("<html>fork</html>\n", encoding="utf-8")
+    (overlay / "runtime" / "electron-helper" / "sprite").mkdir(parents=True)
+    (overlay / "runtime" / "electron-helper" / "sprite" / "hermes-inbox.js").write_text("// inbox\n", encoding="utf-8")
+
+    sidecar_env.root = root
+    sidecar_env.package_dir = pkg
+
+    sidecar_env._apply_overlay()
+
+    assert (pkg / "lib" / "standalone.js").read_text(encoding="utf-8") == "// fork with hermes\n"
+    assert (pkg / "runtime" / "electron-helper" / "index.html").read_text(encoding="utf-8") == "<html>fork</html>\n"
+    assert (pkg / "runtime" / "electron-helper" / "sprite" / "hermes-inbox.js").read_text(encoding="utf-8") == "// inbox\n"
+
+
+def test_apply_overlay_noop_when_missing(sidecar_env, tmp_path, monkeypatch):
+    monkeypatch.delenv("DSH_PET_HOME", raising=False)
+    pkg = tmp_path / "plugin-data" / "runtime" / "node_modules" / "dsh-pet"
+    (pkg / "lib").mkdir(parents=True)
+    (pkg / "lib" / "standalone.js").write_text("// upstream\n", encoding="utf-8")
+    sidecar_env.root = tmp_path / "plugins" / "dsh-pet"  # 没有 overlay 子目录
+    sidecar_env.package_dir = pkg
+
+    sidecar_env._apply_overlay()  # 不报错、不动目标
+
+    assert (pkg / "lib" / "standalone.js").read_text(encoding="utf-8") == "// upstream\n"
+
+
 def test_ensure_runtime_requires_lockfile(sidecar_env, tmp_path, monkeypatch):
     sc = _isolated(sidecar_env, tmp_path, monkeypatch)
     monkeypatch.setattr(Sidecar, "npm_path", lambda self: "npm")
