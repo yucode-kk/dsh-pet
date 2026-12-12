@@ -1,7 +1,7 @@
 name: dsh-pet
 label: dsh-pet 桌宠
 kind: standalone
-version: 0.3.3
+version: 0.4.0
 manifest_version: 2
 api_version: 1
 license: MIT
@@ -24,7 +24,11 @@ description: >
   数据根、配置、对话记忆全部落在 Hermes 插件数据目录，和 DSH 那边互不可见；唯一例外是
   Electron 的 userData（dsh-pet 里写死成共用 `%APPDATA%\dsh-pet-electron-helper`）。
   附带 `hermes dsh-pet status|start|stop|uninstall` 管理命令，用来随时停掉或彻底移除。
-requires_hermes: ">=0.22.0"
+  人机输入以「挂接的网关客户端」身份接入（`gateway attach` + 公开 JSON-RPC：`session.resume` /
+  `session.events.since` / `clarify.lock`），不读网关进程内的私有请求表，会话隔离与作答权限
+  由核心的 `may_settle` 判定。
+# attach 自 v0.22.1 起；may_settle / open_requests 自 v1.0.0 起，三者齐备的首个版本是 v1.0.0。
+requires_hermes: ">=1.0.0"
 
 # 运行时是插件自带的那份 dsh-pet（Node 进程），Hermes 的 Python 环境不装、也不碰。
 python_runtime: external
@@ -40,6 +44,9 @@ provides_hooks:
   - post_tool_call
   - on_interim_message
   - on_session_end
+  # 人机输入：clarify 在桌宠就地作答（走网关公开的 clarify.lock），sudo / secret 只提示。
+  - on_human_input_request
+  - on_human_input_resolved
 
 config_schema:
   autostart: {type: bool, default: true, description: 网关启动时自动拉起桌宠}

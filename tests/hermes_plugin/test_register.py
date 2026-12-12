@@ -158,7 +158,8 @@ def test_register_starts_autostart_thread_on_gateway(gateway_env, monkeypatch):
     started = []
     monkeypatch.setattr(plugin, "_is_gateway_run", lambda argv=None: True)
     monkeypatch.setattr(plugin, "_is_doctor", lambda: False)
-    monkeypatch.setattr(plugin, "_autostart", lambda sidecar, interaction=None: started.append(sidecar))
+    monkeypatch.setattr(plugin, "_autostart",
+                        lambda sidecar, interaction=None, human_input=None: started.append(sidecar))
     monkeypatch.setattr(plugin.threading, "Thread", ImmediateThread)
 
     plugin.register(FakeCtx({"autostart": True}))

@@ -10,17 +10,22 @@ Hermes 每挡住一次等人输入，桌宠这边应该「看得见」，能就�
   Hermes 的这两个请求只认 viewer 的应答帧，插件的钩子拿不到值，这里也就不假装能拿到。
 
 为什么这么接：``tools/human_input_hooks.py`` 的两个钩子是纯观察者（返回值被忽略、payload
-里没有答案），所以答案通道只能走网关自己的 server→client 请求表
-（``gateway/session_server_requests``）。插件跑在网关进程里，能直接按 request id 把
-``clarify`` 请求答掉——和原生面板按下去的是同一行代码。
+里没有答案），所以答案通道只能走网关给客户端留的公开面。桌宠以「挂接的网关客户端」身份
+连上去（``gateway_link``）：只订阅钩子报的那一个会话，从 ``session.resume`` /
+``session.events.since`` 的 ``open_requests`` 读题面，作答走 ``clarify.lock``（批量）或
+一帧应答（非批量）。两条都过核心的 ``may_settle``——「attached + ``session:respond``」：
+不碰 ``gateway.session_server_requests`` 的任何私有字段，也不自己判「谁有权答」。
+「只答钩子报的那个会话」因此是核心规则的直接结果：连接只订阅了它，别的 profile / 别的
+会话的请求根本不在视野里。
 
 已知边界（都是如实的能力边界，不是待办）：
 
+* 连接没就绪（attach 还没完成）时只显示题面、不接答：``locate`` 返回 None，绝不去猜。
 * 开放式问题（没有 choices）现在可在桌宠输入框作答，文本经 ``answer_text`` 动作回传。
 * 菜单 label 上限 32 字符（``/menu/item`` 的 LABEL_MAX），长选项靠本模块的映射表还原。
 * multi_select 问题只能单选作答（回来的是一元素列表）。
 * 消息平台（Telegram/QQ）的 clarify 走 ``tools/clarify_gateway`` 的文本通道，不在这条桥上：
-  桌宠只跟本机 viewer 的请求表打交道。
+  桌宠只跟本机网关的 clarify 请求打交道。
 """
 
 from __future__ import annotations
@@ -33,10 +38,11 @@ import threading
 import time
 import urllib.parse
 from dataclasses import dataclass, field
-from typing import Any, Callable, Optional
+from typing import Any, Optional
 
 from . import api
 from .foreground import choose_active
+from .gateway_link import GatewayLink, GatewayLinkError
 
 _log = logging.getLogger("dsh_pet_hermes")
 
@@ -65,7 +71,7 @@ LABEL_MAX = 32
 #: 气泡停留时长。真正的收起来自 resolved 钩子，这个数只是「钩子没来」时的兜底。
 BUBBLE_MS = 180_000
 
-#: 等 server→client 请求出现的上限：钩子在请求发出去之前触发，得等它落表。
+#: 等请求出现在网关里的上限：钩子在请求发出去之前触发，得等它落表。
 LOCATE_TIMEOUT = 2.0
 LOCATE_STEP = 0.05
 
@@ -123,93 +129,96 @@ def _first_question(item: "_Item") -> str:
     return ""
 
 
-# ── 网关侧的 clarify 请求表 ──────────────────────────────────────────────
+# ── 网关侧：以挂接的客户端身份读题面、作答 ──────────────────────────────
 
 
 @dataclass(frozen=True)
 class Located:
-    """一个已经落在网关请求表里的 clarify 请求（只读快照）。"""
+    """一个还挂在网关里的 clarify 请求（公开快照，来自 ``open_requests``）。"""
 
     request_id: str
     session_id: str
     questions: tuple[dict[str, Any], ...]
     batch: bool
-
-
-def _server_requests() -> Any:
-    """网关进程里的 server→client 请求表；不在网关里就是 None（一次性 CLI 不接这条桥）。"""
-    try:
-        from gateway import session_server_requests  # type: ignore
-
-        return session_server_requests
-    except Exception:  # noqa: BLE001 - 老版本宿主 / 非网关进程都没有这个模块
-        return None
+    #: 网关说已经锁上的题（原生界面先答过的）：桌宠接着往后问，不重问一遍。
+    locked: dict[str, str] = field(default_factory=dict)
 
 
 class _GatewayResolver:
-    """在网关进程里定位一个 clarify 请求，并按里面的题目作答。
+    """用 ``GatewayLink`` 定位并作答：全部走公开 JSON-RPC，不读网关进程内的状态。
 
-    和原生面板做的是同一件事：批量的请求逐题 ``clarify.lock``（最后一题锁上即结），
-    非批量的直接回一帧答案。
+    ``locate`` 只可能返回钩子报的那个会话的请求——连接只订阅了它，别的 profile / 别的
+    会话的请求根本不在 ``open_requests`` 里。「答错会话」不再靠本模块自己判断。
     """
 
+    def __init__(self, link: Any = None) -> None:
+        self._link = link if link is not None else GatewayLink()
+
+    def start(self) -> None:
+        """后台建连（幂等）。attach 一次要 10–18 秒，不能等第一次提问才连。"""
+        self._link.start()
+
+    def stop(self) -> None:
+        self._link.stop()
+
+    @property
+    def ready(self) -> bool:
+        return bool(getattr(self._link, "ready", False))
+
     def locate(self, session_id: str) -> Optional[Located]:
-        """找这个会话正在等的 clarify；找不到 / 有歧义都返回 None。"""
-        module = _server_requests()
-        if module is None:
+        """找这个会话正在等的 clarify；没有 / 连不上都返回 None（只看不答）。"""
+        if not session_id or not self.ready:
             return None
-        with module._lock:
-            candidates = [(rid, pending) for rid, pending in module._open.items()
-                          if pending.method == "clarify"]
-        if not candidates:
+        try:
+            rows = self._link.open_requests(session_id)
+        except GatewayLinkError as exc:
+            _log.debug("dsh-pet 读不到 %s 的待答请求：%s", session_id, exc)
             return None
-        exact = [(rid, pending) for rid, pending in candidates
-                 if session_id and pending.session_id == session_id]
-        if len(exact) == 1:
-            request_id, pending = exact[0]
-        elif len(candidates) == 1:
-            request_id, pending = candidates[0]
-        else:
-            return None  # 多个会话同时提问，分不清是谁的：宁可不接
-        questions = tuple(entry for entry in (pending.params.get("questions") or [])
-                          if isinstance(entry, dict))
-        return Located(request_id, str(pending.session_id or ""), questions, pending.qids is not None)
+        for row in rows:
+            if not isinstance(row, dict) or str(row.get("method") or "") != "clarify":
+                continue
+            request_id = str(row.get("id") or "")
+            if not request_id:
+                continue
+            params = row.get("params") if isinstance(row.get("params"), dict) else {}
+            owner = str(params.get("session_id") or "")
+            if owner and owner != session_id:
+                continue  # 不是这个会话的请求：一个字节都不动
+            questions = tuple(entry for entry in (params.get("questions") or [])
+                              if isinstance(entry, dict))
+            locked = params.get("answers") if isinstance(params.get("answers"), dict) else {}
+            return Located(
+                request_id, session_id, questions, True,
+                {str(qid): str(value) for qid, value in locked.items() if isinstance(value, str)},
+            )
+        return None
 
     def lock(self, located: Located, question_id: str, answer: str) -> Optional[list[str]]:
-        """锁一题的答案；返回还没答的 qid（空列表 = 这次请求已经结掉了），None = 请求不在了。"""
-        module = _server_requests()
-        if module is None:
-            return None
+        """锁一题；返回还没答的 qid（空列表 = 这次请求结掉了），None = 请求不在了。
+
+        核心的 ``clarify.lock`` 只认批量（``qids``）：批量的每一题逐次锁，最后一题锁上时
+        网关自己把请求结掉。``expired``（``None``）就是「等待已经结束」——超时、被取消、
+        或者原生界面先答完了；这时一律当请求没了，绝不再补一帧。
+        """
         try:
-            return module.lock_answer(located.request_id, question_id, answer,
-                                      session_ok=_same_session(located))
-        except ValueError:  # 题目 id 对不上：请求已经被别的路径改掉了
+            remaining = self._link.lock(located.request_id, question_id, answer)
+        except GatewayLinkError as exc:
+            _log.debug("dsh-pet clarify.lock 失败：%s", exc)
             return None
+        return remaining
 
     def settle(self, located: Located, question_id: str, answer: str) -> bool:
-        """非批量请求：直接回一帧 ``{answers, outcome}``，形状与原生面板回的一样。"""
-        module = _server_requests()
-        if module is None:
-            return False
-        frame = {
-            "jsonrpc": "2.0",
-            "id": located.request_id,
-            "result": {"answers": {question_id: answer}, "outcome": "submitted"},
-        }
+        """非批量请求：回一帧 ``{answers, outcome}``，形状与原生面板回的一样。
+
+        应答帧按 JSON-RPC 不产生回复，所以这里只能确认「发出去了」；请求是否被核心收下，
+        由核心的 ``may_settle`` 决定，发错会话的帧会被它静默丢掉。
+        """
         try:
-            return bool(module.resolve(frame, session_ok=_same_session(located)))
-        except Exception:  # noqa: BLE001 - 请求已结：答案放弃即可，别把工作线程带崩
+            self._link.answer_frame(located.request_id, {question_id: answer})
+            return True
+        except GatewayLinkError as exc:
+            _log.debug("dsh-pet 应答帧发不出去：%s", exc)
             return False
-
-
-def _same_session(located: Located) -> Callable[[str, Any], bool]:
-    """只认这次请求自己的会话：请求表是进程级的，别的 profile 的同名会话不该被代答。"""
-
-    def ok(session_id: Any, _events: Any = None) -> bool:
-        return not located.session_id or str(session_id or "") == located.session_id
-
-    return ok
-
 
 def menu_owner(item: "_Item") -> str:
     """这条请求的菜单 owner：同一时刻只挂一个，迟到的点击按 owner 就能判废。"""
@@ -299,6 +308,16 @@ class HumanInputBridge:
         self._thread: Optional[threading.Thread] = None
         self._stop = threading.Event()
 
+    # ── 生命周期 ──────────────────────────────────────────────────────
+    def start(self) -> None:
+        """预热网关连接：attach 要 10–18 秒，等第一次提问才连就来不及了。"""
+        starter = getattr(self._resolver, "start", None)
+        if callable(starter):
+            try:
+                starter()
+            except Exception:  # noqa: BLE001 - 连不上就退回「只看不答」
+                _log.warning("dsh-pet 网关连接起不来", exc_info=True)
+
     # ── 钩子回调：只记一笔 + 入队，立即返回 ────────────────────────────
     def on_request(self, *, kind: Any = "", request_id: Any = "", session_id: Any = None,
                    session_key: Any = None, platform: Any = None, prompt: Any = "",
@@ -337,6 +356,12 @@ class HumanInputBridge:
     def stop(self) -> None:
         """停掉后台线程（插件卸载 / 进程退出时收尾，幂等）。"""
         self._stop.set()
+        stopper = getattr(self._resolver, "stop", None)
+        if callable(stopper):
+            try:
+                stopper()
+            except Exception:  # noqa: BLE001 - 收尾失败不该盖住别的清理
+                pass
 
     # ── 后台线程 ──────────────────────────────────────────────────────
     def _enqueue(self, what: str, request_id: str) -> None:
@@ -497,6 +522,10 @@ class HumanInputBridge:
 
     def _activate(self, runtime: Any, item: _Item) -> None:
         """把一条请求摆上前台：新代次 = 新 owner，旧菜单的迟到点击就此失效。"""
+        if item.kind == "clarify" and not item.located:
+            # 排队期间钩子先于落表：轮到它上前台时补一次定位，否则题面是空的。
+            # 定位可能阻塞数秒，必须放在锁外（钩子与快照读都靠这把锁）。
+            self._locate(item)
         with self._lock:
             self._bump_locked(item)
             item.active = True
@@ -589,8 +618,12 @@ class HumanInputBridge:
         self._request(runtime, "DELETE", path, token=runtime.token, timeout=1.5)
 
     def _locate(self, item: _Item) -> Optional[Located]:
-        """等 server→client 请求出现在表里：钩子先于发请求触发。"""
-        deadline = time.monotonic() + LOCATE_TIMEOUT
+        """等请求出现在网关里：钩子先于发请求触发，得等它落表。
+
+        首次 ``locate`` 要建会话订阅（冷启动可达数秒），这段不算等待窗口：
+        截止时间从它返回之后才开始计，否则请求刚落表就会被误判成「没有」。
+        """
+        deadline: Optional[float] = None
         while True:
             found = self._resolver.locate(item.session_id)
             if found is not None:
@@ -598,7 +631,11 @@ class HumanInputBridge:
                 item.srq = found.request_id
                 item.batch = found.batch
                 item.questions = list(found.questions)
+                if found.locked:
+                    item.locked.update(found.locked)
                 return found
+            if deadline is None:
+                deadline = time.monotonic() + LOCATE_TIMEOUT
             if time.monotonic() >= deadline or self._stop.is_set():
                 return None
             time.sleep(LOCATE_STEP)

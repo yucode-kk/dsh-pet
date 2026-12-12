@@ -85,7 +85,7 @@ class Pet:
 
 
 class FakeResolver:
-    """网关请求表的替身：locate / lock / settle 三件事，答案都记下来。"""
+    """网关连接的替身：locate / lock / settle + start / stop，答案都记下来。"""
 
     def __init__(self):
         self.located: dict[str, Located] = {}
@@ -94,6 +94,14 @@ class FakeResolver:
         self.settles: list[tuple[str, str, str]] = []
         self.remaining: list[object] = []
         self.answer: object = []
+        self.started = 0
+        self.stopped = 0
+
+    def start(self):
+        self.started += 1
+
+    def stop(self):
+        self.stopped += 1
 
     def locate(self, session_id):
         self.locate_calls += 1
@@ -555,6 +563,45 @@ def test_locate_retries_until_the_request_appears(pet, resolver, monkeypatch):
     assert len(seen) == 3
 
 
+def test_locate_deadline_starts_after_the_first_probe(pet, resolver, monkeypatch):
+    """首次 ``locate`` 建订阅可阻塞数秒：这段不计入等待窗口，之后才起截止时间。"""
+    clock = {"now": 100.0}
+    monkeypatch.setattr(hi.time, "monotonic", lambda: clock["now"])
+    monkeypatch.setattr(hi, "LOCATE_TIMEOUT", 0.05)
+    monkeypatch.setattr(hi, "LOCATE_STEP", 0.0)
+    bridge = make(monkeypatch, resolver)
+    found = Located("srq-r1", "s1", (question(),), True)
+    seen = []
+
+    def locate(session_id):
+        seen.append(session_id)
+        clock["now"] += 1.0  # 首次建订阅要 1 秒，远超 0.05 秒的窗口
+        return found if len(seen) > 1 else None
+
+    monkeypatch.setattr(bridge._resolver, "locate", locate)
+    item = bridge._items["r1"] = hi._Item(kind="clarify", request_id="r1", session_id="s1")
+    assert bridge._locate(item) is found
+    assert len(seen) == 2
+
+
+def test_queued_request_is_located_when_it_reaches_the_front(pet, resolver, monkeypatch):
+    """排队时没落表（钩子先于发请求）：轮到它上前台时补定位，题面不能是空的。"""
+    bridge = make(monkeypatch, resolver)
+    ask(bridge, resolver, [question()], request_id="r1", session_id="s1")
+    bridge.on_request(kind="clarify", request_id="r2", session_id="s2", prompt="第二题")
+    bridge._apply("open", "r2")
+    assert bridge._items["r2"].located is False
+
+    resolver.located["s2"] = Located(
+        "srq-r2", "s2", (question("q0", "第二题？", ("甲", "乙")),), True)
+    bridge.on_resolved(kind="clarify", request_id="r1")
+    bridge._apply("close", "r1")
+
+    item = bridge._items["r2"]
+    assert item.located is True
+    assert pet.menus[owner(bridge, "r2")] == ["甲", "乙"]
+
+
 def test_show_next_with_nothing_left_drops_the_menu(pet, resolver, monkeypatch):
     bridge = make(monkeypatch, resolver)
     item = ask(bridge, resolver, [question()])
@@ -634,195 +681,187 @@ def test_close_keeps_the_receipt_bubble_when_we_answered(pet, resolver, monkeypa
     bridge._forget(item)  # 再忘一次也不出错
 
 
-# ── _GatewayResolver：和真网关请求表的契约 ────────────────────────────
+# ── _GatewayResolver：和网关公开 JSON-RPC 的契约 ──────────────────────
 
 
-class FakePending:
-    """``gateway.session_server_requests._Pending`` 的替身（只带这层用到的字段）。"""
-
-    def __init__(self, *, method="clarify", session_id="s1", questions=(), qids=None, params=None):
-        self.method = method
-        self.session_id = session_id
-        self.params = params if params is not None else {"session_id": session_id, "questions": list(questions)}
-        self.qids = qids
+def row(rid, session_id="s1", questions=(), answers=None, method="clarify"):
+    """``open_requests`` 里的一条（``OpenRequestEntry`` 的形状：``id`` / ``method`` / ``params``）。"""
+    params = {"session_id": session_id, "questions": list(questions)}
+    if answers:
+        params["answers"] = dict(answers)
+    return {"id": rid, "method": method, "params": params}
 
 
-class FakeGateway:
-    """``gateway.session_server_requests`` 模块的替身：请求表 + 两个作答入口。"""
+class FakeLink:
+    """``GatewayLink`` 的替身：公开入口四个，调用都记下来。"""
 
-    def __init__(self, pending=None):
-        import threading
-
-        self._lock = threading.Lock()
-        self._open = dict(pending or {})
-        self.lock_calls: list[dict] = []
-        self.frames: list[dict] = []
+    def __init__(self, rows=None, *, ready=True):
+        self.rows = {sid: list(value) for sid, value in (rows or {}).items()}
+        self._ready = ready
+        self.lock_calls: list[tuple[str, str, str]] = []
+        self.frames: list[tuple[str, dict]] = []
         self.lock_result: object = []
         self.lock_error: BaseException | None = None
-        self.resolve_result = True
-        self.resolve_error: BaseException | None = None
+        self.frame_error: BaseException | None = None
+        self.rows_error: BaseException | None = None
+        self.started = 0
+        self.stopped = 0
 
-    def lock_answer(self, request_id, question_id, answer, *, session_ok):
-        self.lock_calls.append({"id": request_id, "qid": question_id, "answer": answer, "ok": session_ok})
+    @property
+    def ready(self):
+        return self._ready
+
+    def start(self):
+        self.started += 1
+
+    def stop(self):
+        self.stopped += 1
+
+    def open_requests(self, session_id):
+        if self.rows_error is not None:
+            raise self.rows_error
+        return list(self.rows.get(session_id) or [])
+
+    def lock(self, request_id, question_id, answer):
+        self.lock_calls.append((request_id, question_id, answer))
         if self.lock_error is not None:
             raise self.lock_error
         return self.lock_result
 
-    def resolve(self, frame, *, session_ok):
-        self.frames.append({"frame": frame, "ok": session_ok})
-        if self.resolve_error is not None:
-            raise self.resolve_error
-        return self.resolve_result
+    def answer_frame(self, request_id, answers):
+        self.frames.append((request_id, dict(answers)))
+        if self.frame_error is not None:
+            raise self.frame_error
 
 
-def gateway_resolver(monkeypatch, gateway):
-    monkeypatch.setattr(hi, "_server_requests", lambda: gateway)
-    return hi._GatewayResolver()
+def link_resolver(link):
+    return hi._GatewayResolver(link=link)
 
 
-def test_server_requests_reads_the_gateway_module(monkeypatch):
-    import sys
-    import types
-
-    sentinel = object()
-    module = types.ModuleType("gateway")
-    module.session_server_requests = sentinel  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, "gateway", module)
-    assert hi._server_requests() is sentinel
-
-
-def test_server_requests_is_none_outside_the_gateway(monkeypatch):
-    import sys
-
-    monkeypatch.setitem(sys.modules, "gateway", None)  # import 直接失败
-    assert hi._server_requests() is None
-
-
-def test_locator_prefers_the_request_of_that_session(monkeypatch):
-    gateway = FakeGateway({
-        "srq-1": FakePending(session_id="s1"),
-        "srq-2": FakePending(session_id="s2"),
-    })
-    resolver = gateway_resolver(monkeypatch, gateway)
-    found = resolver.locate("s2")
+def test_locator_reads_the_request_of_that_session():
+    link = FakeLink({"s2": [row("srq-2", "s2")], "s1": [row("srq-1", "s1")]})
+    found = link_resolver(link).locate("s2")
     assert found is not None and found.request_id == "srq-2"
 
 
-def test_locator_takes_the_only_candidate(monkeypatch):
-    gateway = FakeGateway({"srq-1": FakePending(session_id="s9")})
-    found = gateway_resolver(monkeypatch, gateway).locate("s1")  # 会话对不上，但只有一条
+def test_locator_never_answers_another_sessions_request():
+    """钩子报的会话里没有请求：就算进程里只有一条别人的，也不接（评审第 3 点）。"""
+    link = FakeLink({"s9": [row("srq-1", "s9")]})
+    assert link_resolver(link).locate("s1") is None
+
+
+def test_locator_skips_a_row_named_for_another_session():
+    """同一份快照里混进别的会话的行：跳过它，只认钩子报的会话（评审第 3 点）。"""
+    link = FakeLink({"s1": [row("srq-9", "s9"), row("srq-1", "s1")]})
+    found = link_resolver(link).locate("s1")
     assert found is not None and found.request_id == "srq-1"
 
 
-def test_locator_refuses_ambiguity(monkeypatch):
-    gateway = FakeGateway({
-        "srq-1": FakePending(session_id="s1"),
-        "srq-2": FakePending(session_id="s2"),
-    })
-    resolver = gateway_resolver(monkeypatch, gateway)
-    assert resolver.locate("") is None       # 没身份
-    assert resolver.locate("s3") is None     # 谁也不匹配
+def test_locator_needs_a_session_id():
+    link = FakeLink({"": [row("srq-1", "")]})
+    assert link_resolver(link).locate("") is None
 
 
-def test_locator_ignores_other_methods(monkeypatch):
-    gateway = FakeGateway({"srq-1": FakePending(method="sudo", session_id="s1")})
-    assert gateway_resolver(monkeypatch, gateway).locate("s1") is None
+def test_locator_is_blind_until_the_link_is_ready():
+    link = FakeLink({"s1": [row("srq-1", "s1")]}, ready=False)
+    assert link_resolver(link).locate("s1") is None
 
 
-def test_locator_without_the_gateway_module(monkeypatch):
-    monkeypatch.setattr(hi, "_server_requests", lambda: None)
-    assert hi._GatewayResolver().locate("s1") is None
+def test_locator_ignores_other_methods():
+    link = FakeLink({"s1": [row("srq-1", "s1", method="sudo")]})
+    assert link_resolver(link).locate("s1") is None
 
 
-def test_locator_filters_broken_questions_and_reads_the_batch_flag(monkeypatch):
-    gateway = FakeGateway({
-        "srq-1": FakePending(session_id="s1", questions=[{"qid": "q0"}, "坏的", None],
-                             qids=["q0"]),
-        "srq-2": FakePending(session_id="s2", questions=[{"qid": "q0"}], qids=None),
-    })
-    resolver = gateway_resolver(monkeypatch, gateway)
-    first = resolver.locate("s1")
-    assert first is not None
-    assert first.questions == ({"qid": "q0"},) and first.batch is True
-    second = resolver.locate("s2")
-    assert second is not None and second.batch is False
+def test_locator_survives_a_broken_link():
+    link = FakeLink({"s1": [row("srq-1", "s1")]})
+    link.rows_error = hi.GatewayLinkError("attach 还没完成")
+    assert link_resolver(link).locate("s1") is None
 
 
-def test_lock_passes_the_answer_and_a_session_guard(monkeypatch):
-    gateway = FakeGateway({"srq-1": FakePending(session_id="s1")})
-    gateway.lock_result = ["q1"]
-    resolver = gateway_resolver(monkeypatch, gateway)
+def test_locator_filters_broken_questions_and_reads_locked_answers():
+    link = FakeLink({"s1": [row("srq-1", "s1",
+                                questions=[{"qid": "q0"}, "坏的", None],
+                                answers={"q0": "已经答过的"})]})
+    found = link_resolver(link).locate("s1")
+    assert found is not None
+    assert found.questions == ({"qid": "q0"},)
+    assert found.batch is True
+    assert found.locked == {"q0": "已经答过的"}
+
+
+def test_lock_passes_the_answer_through():
+    link = FakeLink({"s1": [row("srq-1", "s1")]})
+    link.lock_result = ["q1"]
+    resolver = link_resolver(link)
     located = Located("srq-1", "s1", ({"qid": "q0"},), True)
 
     assert resolver.lock(located, "q0", "选项原文") == ["q1"]
-    call = gateway.lock_calls[0]
-    assert (call["id"], call["qid"], call["answer"]) == ("srq-1", "q0", "选项原文")
-    assert call["ok"]("s1") is True
-    assert call["ok"]("别的会话") is False
+    assert link.lock_calls == [("srq-1", "q0", "选项原文")]
 
 
-def test_lock_turns_a_dead_request_into_none(monkeypatch):
-    gateway = FakeGateway({"srq-1": FakePending(session_id="s1")})
-    gateway.lock_error = ValueError("题目 id 对不上")
-    resolver = gateway_resolver(monkeypatch, gateway)
-    assert resolver.lock(Located("srq-1", "s1", (), True), "q0", "x") is None
+def test_lock_treats_expired_as_the_request_being_gone():
+    """``clarify.lock`` 只认批量：``expired``（None）就是等待已结束，绝不补发应答帧。"""
+    link = FakeLink({"s1": [row("srq-1", "s1", questions=[{"qid": "q0"}])]})
+    link.lock_result = None
+    resolver = link_resolver(link)
+
+    assert resolver.lock(Located("srq-1", "s1", ({"qid": "q0"},), False), "q0", "3081") is None
+    assert link.frames == []
 
 
-def test_lock_without_the_gateway_module(monkeypatch):
-    monkeypatch.setattr(hi, "_server_requests", lambda: None)
-    assert hi._GatewayResolver().lock(Located("srq-1", "s1", (), True), "q0", "x") is None
+def test_lock_turns_a_vanished_request_into_none():
+    link = FakeLink({})  # 请求已经没了
+    link.lock_result = None
+    assert link_resolver(link).lock(Located("srq-1", "s1", (), True), "q0", "x") is None
 
 
-def test_settle_sends_the_same_frame_the_native_panel_does(monkeypatch):
-    gateway = FakeGateway()
-    resolver = gateway_resolver(monkeypatch, gateway)
+def test_lock_turns_a_link_failure_into_none():
+    link = FakeLink({"s1": [row("srq-1", "s1")]})
+    link.lock_error = hi.GatewayLinkError("clarify.lock 被拒：permission_denied")
+    assert link_resolver(link).lock(Located("srq-1", "s1", (), True), "q0", "x") is None
+
+
+def test_settle_sends_the_same_frame_the_native_panel_does():
+    link = FakeLink()
+    resolver = link_resolver(link)
     located = Located("srq-1", "s1", (), False)
 
     assert resolver.settle(located, "q0", "3081") is True
-    frame = gateway.frames[0]
-    assert frame["frame"] == {
-        "jsonrpc": "2.0",
-        "id": "srq-1",
-        "result": {"answers": {"q0": "3081"}, "outcome": "submitted"},
-    }
-    assert frame["ok"]("s1") is True
-
-    gateway.resolve_result = False       # 请求已经结掉了
-    assert resolver.settle(located, "q0", "3081") is False
+    assert link.frames == [("srq-1", {"q0": "3081"})]
 
 
-def test_settle_swallows_gateway_errors(monkeypatch):
-    gateway = FakeGateway()
-    gateway.resolve_error = RuntimeError("请求表炸了")
-    resolver = gateway_resolver(monkeypatch, gateway)
-    assert resolver.settle(Located("srq-1", "s1", (), False), "q0", "x") is False
+def test_settle_reports_a_dead_link():
+    link = FakeLink()
+    link.frame_error = hi.GatewayLinkError("连接已关闭")
+    assert link_resolver(link).settle(Located("srq-1", "s1", (), False), "q0", "x") is False
 
 
-def test_settle_without_the_gateway_module(monkeypatch):
-    monkeypatch.setattr(hi, "_server_requests", lambda: None)
-    assert hi._GatewayResolver().settle(Located("srq-1", "s1", (), False), "q0", "x") is False
+def test_resolver_delegates_start_and_stop():
+    link = FakeLink()
+    resolver = link_resolver(link)
+    resolver.start()
+    resolver.stop()
+    assert (link.started, link.stopped) == (1, 1)
 
 
-def test_session_guard_allows_anyone_when_the_session_is_unknown(monkeypatch):
-    guard = hi._same_session(Located("srq-1", "", (), True))
-    assert guard("随便") is True
-    assert guard(None) is True
+def test_bridge_start_and_stop_reach_the_resolver(pet, resolver, monkeypatch):
+    bridge = make(monkeypatch, resolver)
+    bridge.start()
+    bridge.stop()
+    assert resolver.started == 1
+    assert resolver.stopped == 1
 
 
-# ── 真 resolver + 假网关 + 假桌宠：整条作答链路 ───────────────────────
+# ── 真 resolver + 假网关连接 + 假桌宠：整条作答链路 ───────────────────
 
 
 def test_real_resolver_answers_questions_one_by_one(pet, monkeypatch):
-    """逐题作答：每题一次 lock_answer，最后一题锁上就不再碰请求表。"""
-    gateway = FakeGateway({
-        "srq-1": FakePending(session_id="s1",
-                             questions=[{"qid": "q0", "question": "端口？", "choices": ["3080", "3081"]},
-                                        {"qid": "q1", "question": "尺寸？", "choices": ["小", "大"]}],
-                             qids=["q0", "q1"]),
-    })
-    gateway.lock_result = ["q1"]
-    resolver = gateway_resolver(monkeypatch, gateway)
-    bridge = HumanInputBridge(RecordingSidecar(Runtime()), resolver=resolver)
+    """逐题作答：每题一次 ``clarify.lock``，最后一题锁上就不再碰连接。"""
+    link = FakeLink({"s1": [row("srq-1", "s1",
+                                questions=[{"qid": "q0", "question": "端口？", "choices": ["3080", "3081"]},
+                                           {"qid": "q1", "question": "尺寸？", "choices": ["小", "大"]}])]})
+    link.lock_result = ["q1"]
+    bridge = HumanInputBridge(RecordingSidecar(Runtime()), resolver=link_resolver(link))
     monkeypatch.setattr(bridge, "_ensure_thread", lambda: None)
 
     bridge.on_request(kind="clarify", request_id="r1", session_id="s1", prompt="端口？\n尺寸？")
@@ -831,32 +870,29 @@ def test_real_resolver_answers_questions_one_by_one(pet, monkeypatch):
 
     pet.clicks["3080"] = "mimi"
     bridge._sweep()
-    assert [call["qid"] for call in gateway.lock_calls] == ["q0"]
+    assert [call[1] for call in link.lock_calls] == ["q0"]
     assert pet.menus[owner(bridge)] == ["小", "大"]     # 换到第二题
 
-    gateway.lock_result = []                            # 最后一题：网关自己结
+    link.lock_result = []                               # 最后一题：网关自己结
     pet.clicks["大"] = "mimi"
     bridge._sweep()
-    assert [(call["qid"], call["answer"]) for call in gateway.lock_calls] == [("q0", "3080"), ("q1", "大")]
+    assert [(call[1], call[2]) for call in link.lock_calls] == [("q0", "3080"), ("q1", "大")]
     assert pet.menus == {}
     assert bridge._items == {}
 
 
 def test_real_resolver_cleans_up_when_the_request_vanishes(pet, monkeypatch):
-    """重复提交 / 请求已失效：lock_answer 返回 None，桌宠这边只负责撤卡。"""
-    gateway = FakeGateway({"srq-1": FakePending(session_id="s1",
-                                                questions=[{"qid": "q0", "choices": ["甲", "乙"]}],
-                                                qids=["q0"])})
-    gateway.lock_result = None
-    resolver = gateway_resolver(monkeypatch, gateway)
-    bridge = HumanInputBridge(RecordingSidecar(Runtime()), resolver=resolver)
+    """重复提交 / 请求已失效：``clarify.lock`` 回 None，桌宠这边只负责撤卡。"""
+    link = FakeLink({"s1": [row("srq-1", "s1", questions=[{"qid": "q0", "choices": ["甲", "乙"]}])]})
+    link.lock_result = None
+    bridge = HumanInputBridge(RecordingSidecar(Runtime()), resolver=link_resolver(link))
     monkeypatch.setattr(bridge, "_ensure_thread", lambda: None)
     bridge.on_request(kind="clarify", request_id="r1", session_id="s1", prompt="选一个")
     bridge._apply("open", "r1")
 
     pet.clicks["甲"] = "mimi"
     bridge._sweep()
-    assert len(gateway.lock_calls) == 1
+    assert len(link.lock_calls) == 1
     assert pet.menus == {}
     assert pet.of("/bubble/clear") != []
     assert bridge._items == {}
@@ -864,4 +900,21 @@ def test_real_resolver_cleans_up_when_the_request_vanishes(pet, monkeypatch):
     # 再点一次也不会凭空多答一次（卡已经没了，菜单也注销了）
     pet.clicks["乙"] = "mimi"
     bridge._sweep()
-    assert len(gateway.lock_calls) == 1
+    assert len(link.lock_calls) == 1
+
+
+def test_real_resolver_resumes_where_the_native_panel_left_off(pet, monkeypatch):
+    """原生界面先锁了 q0：桌宠从 q1 开始问，不把已答的题重问一遍。"""
+    link = FakeLink({"s1": [row("srq-1", "s1",
+                                questions=[{"qid": "q0", "question": "端口？", "choices": ["3080", "3081"]},
+                                           {"qid": "q1", "question": "尺寸？", "choices": ["小", "大"]}],
+                                answers={"q0": "3081"})]})
+    bridge = HumanInputBridge(RecordingSidecar(Runtime()), resolver=link_resolver(link))
+    monkeypatch.setattr(bridge, "_ensure_thread", lambda: None)
+    bridge.on_request(kind="clarify", request_id="r1", session_id="s1", prompt="端口？\n尺寸？")
+    bridge._apply("open", "r1")
+
+    item = bridge._items["r1"]
+    assert item.locked == {"q0": "3081"}
+    assert pet.menus[owner(bridge)] == ["小", "大"]
+    assert pet.texts()[-1].startswith("❓ 2/2 尺寸？")

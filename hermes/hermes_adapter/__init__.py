@@ -82,13 +82,14 @@ def register(ctx: Any) -> None:
     if sidecar.autostart and _is_gateway_run() and not _is_doctor():
         threading.Thread(
             target=_autostart,
-            args=(sidecar, interaction),
+            args=(sidecar, interaction, human_input),
             name="dsh-pet-autostart",
             daemon=True,
         ).start()
 
 
-def _autostart(sidecar: Sidecar, interaction: InteractionPublisher | None = None) -> None:
+def _autostart(sidecar: Sidecar, interaction: InteractionPublisher | None = None,
+               human_input: HumanInputBridge | None = None) -> None:
     """延迟拉起；失败只记日志，不影响 Hermes 启动。"""
     import time
 
@@ -98,6 +99,8 @@ def _autostart(sidecar: Sidecar, interaction: InteractionPublisher | None = None
     except Exception as error:  # noqa: BLE001 - 启动失败不能拖垮网关
         _log.warning("dsh-pet 桌宠启动失败：%s", error)
         return
+    if human_input is not None:  # 桌宠起来了才值得连网关：attach 要 10–18 秒
+        human_input.start()
     if interaction is not None:  # 老调用方（只有一个参数）照旧能跑
         threading.Thread(
             target=interaction.loop,
