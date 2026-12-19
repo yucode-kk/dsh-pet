@@ -25,6 +25,21 @@ Configuration (`plugins.entries.dsh-pet.settings`): `autostart` (default `true`)
 `node_path`, `port` (default `3080`, next free port is used), and `dsh_pet_path`
 (explicit path to a dsh-pet package; leave empty for the plugin-managed runtime).
 
+### Hook timeouts and the fail-closed path
+
+`pre_tool_call` is the only Hermes hook that runs **fail-closed**: if the callback has not
+returned within 30s, that tool call is refused with
+`pre_tool_call plugin callback timed out or is still running`. The adapter stays far inside
+that budget because the callback is pure memory work and the publish happens **outside** the
+lock, on a queue written with `put_nowait`. If you touch `_tool_start` or `_enqueue`, keep both
+invariants: moving the publish inside the lock, or switching to a blocking `put`, turns a
+stalled pet into "every tool call is refused", which reads as a broken host rather than a
+broken pet.
+
+Under sustained load that queue drops the **newest** state (whatever is already on screen
+wins) and does so silently, so the pet can lag instead of freezing. That is deliberate, not a
+bug to report.
+
 ## Requirements
 
 - Node.js >= 22.12 and `npm` on `PATH` (the plugin installs/starts a Node runtime).

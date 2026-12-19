@@ -541,6 +541,8 @@ class Notifier:
                 entry["task"] = detail
                 entry["ts"] = now
             entry["activity"] = now
+        # 发布必须在锁外：pre_tool_call 是 fail-closed hook，超 30s 会拒掉这次工具调用，
+        # 锁内做 I/O 或等待会把桌宠的卡顿变成「宿主工具被拒」。
         self._publish()
 
     def _drop_detail(self, sid: str, tool_call_id: Any) -> None:
@@ -634,6 +636,8 @@ class Notifier:
         self._publish()
 
     def _enqueue(self, state: str, task: Optional[str]) -> None:
+        # put_nowait 是硬约束：换成阻塞的 put，队列一满就会卡住调用方，pre_tool_call
+        # 那条路 30s 超时后 fail-closed 直接拒掉工具调用。
         try:
             self._queue.put_nowait((state, task))
         except queue.Full:
